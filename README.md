@@ -177,14 +177,15 @@ Three-tier: HTTP `Content-Type` header → URL extension (`mime_guess`) → byte
 
 | Key pattern | Type | Purpose |
 |---|---|---|
-| `jobs:pending` | ZSET | Priority queue (score = priority, member = `"file:\|<id>"` / `"chunk:\|<id>"`) |
+| `jobs:pending:{N}` | ZSET | Sharded priority queue (score = priority, member = `"file:\|<id>"` / `"chunk:\|<id>"`) |
+| `jobs:delayed` | ZSET | Retry backoff queue (score encodes retry timestamp + shard) |
 | `jobs:running:<id>` | String | Worker lease (TTL = 3600s, heartbeat every 10s) |
 | `jobs:state:<id>` | Hash | `kind`, `status`, `retry_count`, `error`, `retry_after` |
 | `jobs:progress:<id>` | Pub/Sub | Progress events (JSON `ProgressEvent`) |
-| `jobs:chunks:<hash>` | Set | Completed chunk hashes (crash recovery) |
 | `jobs:chunk_results:<parent_id>` | Hash | `chunk_index` → JSON `ChunkRef` |
-| `jobs:counter:<parent_id>` | String | Atomic chunk completion counter |
-| `batches:state:<id>` | Hash | Batch status |
+| `jobs:chunk_tracker:<parent_id>` | Hash | `total` / `completed` / `failed` — O(1) terminal check |
+| `jobs:counter:<parent_id>` | String | Progress counter for chunk completion |
+| `batches:state:<id>` | Hash | Batch status (derived from child jobs at query time) |
 
 ## CLI (gRPC client)
 
@@ -203,10 +204,12 @@ ingest files list [--mime] [--limit]     # list stored file metadata
 ingest files get <hash>            # get file metadata by hash
 ingest files download <hash> [--output PATH] [--range-start N] [--range-end N]
                                   # stream original (decompressed) bytes
-ingest files delete <hash>         # delete file metadata
 ```
 
 `--server` / `INGEST_SERVER_ADDR` (default `[::1]:50051`) sets gRPC endpoint.
+Follow mode streams progress over the `WatchBatch` gRPC RPC — the CLI never
+connects to Redis directly. Piped stdout automatically switches query output
+to JSON.
 
 ## Chunked Downloads
 
@@ -217,16 +220,16 @@ Files larger than `compression.threshold_mb` (512 MB default) are automatically 
 3. Each `ChunkJob` carries its own URL, auth headers, dest path — no parent lookup at download time
 4. Chunks are compressed individually (gzip by default), uploaded, and tracked in Redis
 5. On last chunk: all `ChunkRef`s sorted by index → Merkle root (SHA-256 of concatenated chunk hashes) → `Metadata` with `Manifest` → parent `FileJob` finalized
-6. Finalization race: two chunks may simultaneously finalize → second gets Mongo duplicate-key error (logged and ignored)
+6. Finalization is driven by an O(1) per-parent tracker (`jobs:chunk_tracker:<parent_id>` with `total`/`completed`/`failed`); when `completed + failed == total` but some chunks failed, the parent is failed instead of hanging
 
 ## Storage Providers
 
 | Provider | Status |
 |---|---|
 | **Local** | Fully implemented — upload, download, health check |
-| GDrive | Upload partially implemented |
-| Dropbox | Stub (`todo!()`) |
-| S3 | Stub (`Err("Not implemented")`) |
+| GDrive | Fully implemented — resumable streaming upload/download |
+| Dropbox | Fully implemented — streaming upload/download |
+| S3 | Fully implemented — streaming upload/download |
 
 ## Test commands
 
@@ -250,7 +253,8 @@ cargo fmt && cargo check
 
 ## Current Limitations
 
-- Only `LocalProvider` works; GDrive partial, Dropbox/S3 stubs
-- Video compression runs synchronously in `spawn_blocking` (ffmpeg bindings)
+- Video compression runs in `spawn_blocking` (ffmpeg bindings)
 - FTP URL accepted for preflight, no actual download
 - PDF compression not implemented
+- Range reads decode the whole containing chunk (prefix discarded)
+- Chunks are fetched sequentially during reassembly

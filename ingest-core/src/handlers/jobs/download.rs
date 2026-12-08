@@ -1,4 +1,7 @@
-use crate::{error::JobError, handlers::jobs::JobEnvelope, job::FileJobSpec, models::Headers};
+use crate::{
+    domain::ResolvedSourceAuth, error::JobError, handlers::jobs::JobEnvelope, job::FileJobSpec,
+    models::Headers,
+};
 use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
@@ -143,7 +146,7 @@ pub(crate) fn extract_file_job(job: &JobEnvelope) -> Result<&FileJob, JobError> 
 fn apply_auth_headers(
     request: RequestBuilder,
     resource: &FileJobSpec,
-    auth_token: Option<&str>,
+    source_auth: &ResolvedSourceAuth,
 ) -> RequestBuilder {
     let origin = resource.url.origin();
     let request = if let Ok(val) = HeaderValue::from_str(&origin.ascii_serialization()) {
@@ -152,7 +155,7 @@ fn apply_auth_headers(
         request
     };
 
-    if let Some(token) = auth_token {
+    if let Some(token) = source_auth.bearer() {
         Headers::bearer(token).apply(request)
     } else if let Some(headers) = &resource.config.as_ref().and_then(|c| c.headers.as_ref()) {
         headers.apply(request)
@@ -165,9 +168,10 @@ fn apply_auth_headers(
 pub(crate) async fn initiate_head(
     resource: &FileJobSpec,
     client: &Client,
-    auth_token: Option<&str>,
+    source_auth: &ResolvedSourceAuth,
 ) -> Result<HeadInfo, JobError> {
-    let request = apply_auth_headers(client.head(resource.url.as_str()), resource, auth_token);
+    let url = source_auth.resolve_url(&resource.url);
+    let request = apply_auth_headers(client.head(url.as_str()), resource, source_auth);
     let response = request.send().await?;
 
     if !response.status().is_success() {
@@ -334,9 +338,10 @@ pub(crate) async fn download_range_chunk(
 pub(crate) async fn initiate_download(
     resource: &FileJobSpec,
     client: &Client,
-    auth_token: Option<&str>,
+    source_auth: &ResolvedSourceAuth,
 ) -> Result<(Response, DownloadInfo), JobError> {
-    let request = apply_auth_headers(client.get(resource.url.as_str()), resource, auth_token);
+    let url = source_auth.resolve_url(&resource.url);
+    let request = apply_auth_headers(client.get(url.as_str()), resource, source_auth);
     let response = request.send().await?;
 
     if !response.status().is_success() {

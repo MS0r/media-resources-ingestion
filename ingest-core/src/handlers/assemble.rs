@@ -206,27 +206,16 @@ fn stream_chunks(
             let skip = local_start - chunk.offset_start;
             let take = local_end - local_start + 1;
 
-            let mut raw = storage
+            let raw = storage
                 .download(&chunk.storage_path)
                 .await
                 .map_err(|e| JobError::OtherFatal(format!("chunk download failed: {e}")))?;
 
-            // Pull the raw compressed bytes into a buffer so the
-            // decompressor can run. For seek-required formats (zip, 7z)
-            // the decompressor buffers internally; for streaming formats
-            // (gzip, zstd) we still need a contiguous buffer because the
-            // decompressor API takes ownership of the `Read` it wraps.
-            let mut buf = Vec::with_capacity((chunk.size_compressed.unwrap_or(chunk.size_original)) as usize);
-            raw.read_to_end(&mut buf)
-                .await
-                .map_err(|e| JobError::OtherFatal(format!("chunk read failed: {e}")))?;
-
-            // Per-chunk compression: use chunk.compression (the
-            // actually-applied strategy) rather than the manifest summary.
+            // Stream the compressed bytes straight into the decompressor.
+            // Seek-required formats (zip/7z) buffer internally; gzip/zstd
+            // and passthrough stream without a full in-memory copy.
             let chunk_compression = &chunk.compression;
-
-            let input: Box<dyn tokio::io::AsyncRead + Unpin + Send> =
-                Box::new(std::io::Cursor::new(buf));
+            let input: Box<dyn tokio::io::AsyncRead + Unpin + Send> = raw;
             // The decoder needs to produce `skip + take` bytes total so
             // we can discard the first `skip` and emit only `take`. Pass
             // `0` for no limit when both are zero.
@@ -389,7 +378,10 @@ mod tests {
     }
 
     fn provider_cache_for_test() -> Arc<ProviderCache> {
-        Arc::new(ProviderCache::new(AuthProviderRegistry::new()))
+        Arc::new(ProviderCache::new(
+            AuthProviderRegistry::new(),
+            Arc::new(wreq::Client::new()),
+        ))
     }
 
     fn sha256_hex(data: &[u8]) -> String {

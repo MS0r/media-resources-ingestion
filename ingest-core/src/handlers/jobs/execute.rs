@@ -3,10 +3,10 @@ use chrono::Utc;
 
 use crate::{
     AppConfig,
+    domain::ResolvedSourceAuth,
     error::{AuthResolutionError, JobErrorOutcome},
     job::{ChunkJob, FileJob, FileJobSpec, JobEffect, JobOutcome, JobStatus},
     models::{ChunkRef, CompressionOverride, GenericCompressionStrategy},
-    services::mongo::UpsertResult,
     storage::{Provider, ProviderCache},
 };
 
@@ -52,7 +52,7 @@ fn parse_chunk_size(s: &str) -> u64 {
 pub(crate) async fn resolve_source_auth(
     resource: &FileJobSpec,
     provider_cache: &ProviderCache,
-) -> Result<Option<String>, AuthResolutionError> {
+) -> Result<ResolvedSourceAuth, AuthResolutionError> {
     let config = resource.config.as_ref();
     let source_auth = config
         .and_then(|c| c.source_auth)
@@ -61,7 +61,9 @@ pub(crate) async fn resolve_source_auth(
     let resolved = source_auth.resolve_for_url(&resource.url);
 
     match resolved {
-        crate::domain::SourceAuth::None | crate::domain::SourceAuth::Headers => Ok(None),
+        crate::domain::SourceAuth::None | crate::domain::SourceAuth::Headers => {
+            Ok(ResolvedSourceAuth::None)
+        }
         crate::domain::SourceAuth::Gdrive | crate::domain::SourceAuth::Dropbox => {
             let name = match resolved {
                 crate::domain::SourceAuth::Gdrive => "gdrive",
@@ -78,17 +80,17 @@ pub(crate) async fn resolve_source_auth(
                     provider: name.to_string(),
                     error: e.to_string(),
                 })?;
-            Ok(Some(token))
+            Ok(ResolvedSourceAuth::Bearer(token))
         }
         crate::domain::SourceAuth::S3Presigned => {
             // S3 source: generate a pre-signed URL for the full object.
-            // Detection from URL would require parsing bucket/key which is complex.
-            // For now, require explicit source_auth: s3 and use env vars.
             tracing::info!("S3 source auth: generating pre-signed URL");
             match generate_s3_presigned_url(resource.url.as_str()).await {
                 Ok(presigned_url) => {
                     tracing::info!("Generated pre-signed S3 URL");
-                    Ok(Some(format!("__S3_PRESIGNED__{}", presigned_url)))
+                    let url = url::Url::parse(&presigned_url)
+                        .map_err(|e| AuthResolutionError::S3Presign(e.to_string()))?;
+                    Ok(ResolvedSourceAuth::PresignedUrl(url))
                 }
                 Err(e) => Err(AuthResolutionError::S3Presign(e)),
             }
@@ -131,31 +133,17 @@ async fn generate_s3_presigned_url(url: &str) -> Result<String, String> {
     Ok(presigned_request.uri().to_string())
 }
 
-/// Check if a resolved auth value is an S3 pre-signed URL marker.
-fn is_s3_presigned(auth: &str) -> bool {
-    auth.starts_with("__S3_PRESIGNED__")
-}
-
-/// Extract the actual URL from a pre-signed marker string.
-fn extract_s3_url(auth: &str) -> &str {
-    auth.strip_prefix("__S3_PRESIGNED__").unwrap_or(auth)
-}
-
-/// Extract auth headers from resource config, falling back to resolved token.
+/// Extract auth headers from resource config for chunk jobs. A pre-signed URL
+/// carries its auth in the URL itself, so no header is emitted.
 fn resolve_auth_for_chunks(
     resource: &FileJobSpec,
-    resolved_token: Option<&str>,
+    resolved: &ResolvedSourceAuth,
 ) -> (Option<String>, Option<String>) {
-    // If we have a dynamically resolved token, use it
-    if let Some(token) = resolved_token {
-        if is_s3_presigned(token) {
-            // S3 pre-signed URL — auth is in the URL itself, no header needed
-            (None, None)
-        } else {
-            (Some(format!("Bearer {}", token)), None)
-        }
+    if let Some(token) = resolved.bearer() {
+        (Some(format!("Bearer {}", token)), None)
+    } else if resolved.presigned_url().is_some() {
+        (None, None)
     } else {
-        // Fall back to static headers
         resource
             .config
             .as_ref()
@@ -169,7 +157,7 @@ async fn spawn_chunk_jobs(
     file_job: &FileJob,
     total_size: u64,
     config: &AppConfig,
-    resolved_auth: Option<&str>,
+    resolved_auth: &ResolvedSourceAuth,
     mime: &str,
 ) -> Result<Vec<ChunkJob>, JobErrorOutcome> {
     let chunk_size = match &file_job.chunk_size {
@@ -221,15 +209,10 @@ async fn spawn_chunk_jobs(
         let offset_start = (i as u64) * chunk_size;
         let offset_end = ((i as u64 + 1) * chunk_size - 1).min(total_size.saturating_sub(1));
 
-        let chunk_url = if let Some(token) = resolved_auth
-            && is_s3_presigned(token)
-        {
-            // For S3 sources, generate a separate pre-signed URL per chunk
-            // (includes the Range in the signature or uses same URL + Range header)
-            url::Url::parse(extract_s3_url(token)).unwrap_or_else(|_| resource.url.clone())
-        } else {
-            resource.url.clone()
-        };
+        let chunk_url = resolved_auth
+            .presigned_url()
+            .cloned()
+            .unwrap_or_else(|| resource.url.clone());
 
         ChunkJob {
             _id: uuid::Uuid::new_v4().to_string(),
@@ -245,6 +228,10 @@ async fn spawn_chunk_jobs(
             updated_at: now,
             chunk_hash: None,
             error: None,
+            worker_id: None,
+            started_at: None,
+            finished_at: None,
+            retry_after: None,
             url: chunk_url,
             authorization: auth.clone(),
             cookie: cookie.clone(),
@@ -284,7 +271,7 @@ impl super::JobHandler for FileJobHandler {
             pr.report("preflight", 1, Some(7), None).await;
         }
         let (head_size, head_ranges, head_mime) =
-            match initiate_head(resource, &ctx.http_client, ctx.auth_token.as_deref()).await {
+            match initiate_head(resource, &ctx.http_client, &ctx.source_auth).await {
                 Ok(info) => (info.content_length, info.accept_ranges, info.mime_type),
                 Err(e) => {
                     tracing::warn!(error = %e, "HEAD preflight failed, falling back to GET");
@@ -299,14 +286,9 @@ impl super::JobHandler for FileJobHandler {
                         pr.report("splitting", 2, Some(7), Some("Spawning chunk jobs"))
                             .await;
                     }
-                    let chunks = spawn_chunk_jobs(
-                        file_job,
-                        size,
-                        &ctx.config,
-                        ctx.auth_token.as_deref(),
-                        &head_mime,
-                    )
-                    .await?;
+                    let chunks =
+                        spawn_chunk_jobs(file_job, size, &ctx.config, &ctx.source_auth, &head_mime)
+                            .await?;
                     return Ok(JobOutcome::Done(JobEffect::ChunksSpawned { chunks }));
                 }
                 tracing::warn!(
@@ -321,7 +303,7 @@ impl super::JobHandler for FileJobHandler {
             pr.report("download", 2, Some(7), None).await;
         }
         let (response, mut download) =
-            initiate_download(resource, &ctx.http_client, ctx.auth_token.as_deref()).await?;
+            initiate_download(resource, &ctx.http_client, &ctx.source_auth).await?;
 
         let resp_content_length = response.content_length();
         let resp_accept_ranges = response
@@ -342,7 +324,7 @@ impl super::JobHandler for FileJobHandler {
                     file_job,
                     resp_size,
                     &ctx.config,
-                    ctx.auth_token.as_deref(),
+                    &ctx.source_auth,
                     &download.mime_type,
                 )
                 .await?;
@@ -385,7 +367,7 @@ impl super::JobHandler for FileJobHandler {
                         file_job,
                         byte_count,
                         &ctx.config,
-                        ctx.auth_token.as_deref(),
+                        &ctx.source_auth,
                         &download.mime_type,
                     )
                     .await?;
@@ -406,12 +388,12 @@ impl super::JobHandler for FileJobHandler {
         if let Some(pr) = pr {
             pr.report("dedup", 3, Some(7), None).await;
         }
-        match ctx.db.upsert_file_metadata(&hash_hex).await? {
-            UpsertResult::Duplicate(existing) => {
-                handle_duplicate(&temp_path, &existing.file_hash).await?;
-                return Ok(JobOutcome::Done(JobEffect::DuplicateSkipped));
-            }
-            UpsertResult::Inserted => {}
+        // Only a materialised recording (real storage_path) counts as a
+        // duplicate. A crashed earlier attempt can never leave a poisoned
+        // placeholder behind because metadata is written after upload.
+        if let Some(existing) = ctx.db.find_materialised_file(&hash_hex).await? {
+            handle_duplicate(&temp_path, &existing.file_hash).await?;
+            return Ok(JobOutcome::Done(JobEffect::DuplicateSkipped));
         }
 
         // ── Phase 5: handle (compress + upload + metadata) ───────────────
@@ -566,12 +548,28 @@ mod tests {
     }
 
     #[test]
-    fn test_is_s3_presigned() {
-        assert!(is_s3_presigned(
-            "__S3_PRESIGNED__https://s3.amazonaws.com/file"
-        ));
-        assert!(!is_s3_presigned("Bearer token123"));
-        assert!(!is_s3_presigned(""));
+    fn test_resolved_source_auth_kinds() {
+        let url = url::Url::parse("https://s3.amazonaws.com/file").unwrap();
+        assert_eq!(ResolvedSourceAuth::None.bearer(), None);
+        assert_eq!(
+            ResolvedSourceAuth::Bearer("tok".into()).bearer(),
+            Some("tok")
+        );
+        assert_eq!(
+            ResolvedSourceAuth::PresignedUrl(url.clone()).presigned_url(),
+            Some(&url)
+        );
+        assert_eq!(
+            ResolvedSourceAuth::PresignedUrl(url.clone())
+                .resolve_url(&url::Url::parse("https://example.com/x").unwrap()),
+            &url
+        );
+        assert_eq!(
+            ResolvedSourceAuth::None
+                .resolve_url(&url::Url::parse("https://example.com/x").unwrap())
+                .as_str(),
+            "https://example.com/x"
+        );
     }
 
     #[test]
@@ -623,11 +621,13 @@ mod tests {
     }
 
     #[test]
-    fn test_extract_s3_url() {
+    fn test_extract_s3_url_removed() {
+        // The stringly-typed `__S3_PRESIGNED__` marker was replaced by
+        // `ResolvedSourceAuth::PresignedUrl`.
+        let url = url::Url::parse("https://example.com/file").unwrap();
         assert_eq!(
-            extract_s3_url("__S3_PRESIGNED__https://example.com/file"),
-            "https://example.com/file"
+            ResolvedSourceAuth::PresignedUrl(url.clone()).resolve_url(&url),
+            &url
         );
-        assert_eq!(extract_s3_url("no-prefix"), "no-prefix");
     }
 }

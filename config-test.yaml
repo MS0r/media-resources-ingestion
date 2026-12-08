@@ -1,26 +1,7 @@
 path: /mnt/c/Users/micka/Downloads
 priority: 0
 chunk_size: 128MB
-compression_override: avif
-headers:
-  Authorization: Bearer Token
 resources:
-  - url: https://download946.mediafire.com/zad6gg9933dg6zBW9WHzouSaAPJN2iV6X6YfjFoWNT9LTCbzbIurCVRYIdcIcz2I3dCwHrqs5LbyqGrkaMY1HfxlwtgVlrm6nijchuIUIKY0XlFaCYAWCOD_2AAQGIJrV9R4OghVqKpRmbZBsK_zYPMQQVhGUU9xjV_Y-1bWoKA/toqgel4eqp4fq7u/LEG1OBat1manLotD5arkKn8ight-elamigos.part1.rar
-    name: batman
+  - url: https://download2390.mediafire.com/ftamv2gz3qjgOuvavqtp26IMfG6RTGWtquU_uhrbcG_CTlt3gjeduwbakuZk7IKFJdlTlcnCgVrGahfbPSt9B2Rruokx_X-907AsMpddh0hGQq3cAV-pQv2R3nq2MgV5ltV934mN43htdos-ljBd9dDxgb1YiNDvCcV11br1Epv2RxY/zzekhvjqpjhuec5/De5adCel7ls-16.06.2026-elamigos.rar
     priority: 10
-    dest:
-      provider: local
-    config:
-      compression_override: zip
-  # - url: https://myapi.app/savetwt/proxy/eyJpdiI6ImlERlRlUlYzalJNdm5UU0RTVE9oQkE9PSIsInZhbHVlIjoiZmUwdVJjRlE1VlJlbkZYQWNtVnp5Nm1RUTVvVGl3Unk1dE9ERFVPUnN0Q3FjZVZZVmFleUtIeUIyRFpDS0pGRkRRMlZHSmdDMWNTejBYVTZJeEMxSEdwVTlEdW5pdVk4QkVmSmpuR0d1cE45MEQvYTJJdG5CSU5mQWp0UUJmUXhhcE1TNHRWd3d0WWlBakhKNjFuMmdIWlMzbm1MTkhWOTUraTdrK0JsbVVCNkw0d245VlRoa2huRGxYYUdTNUhaOXpYeC9HQVlGZUpFd2w3cEd5ZDVSK0xQT2hIWWlZZ1l5M3BuKzRaR09JOGtxblZzNGJMdzFReU9wc2lOYjJuU2JlS1FpSTNmNXNiTnJRMjR4YnVwRHB4YnExdUFPTkFNc2VsZUJmMUtSZ0pEUksyMDJrdjZHbFVlcUJyS1UvRW4iLCJtYWMiOiI5NzU0OGU1OWVjYzEwMTY1MWE4OWY4NTgwZTMyNjY5YWRiNDYzNGM2OWIzY2FhNzIxZmZkMzM2NTQzMDZkMzdlIiwidGFnIjoiIn0%3D
-  #   name: video
-  #   config:
-  #     compression_override: av1
-  #     quality: 25
-  # - url: https://example3.com/resource.mov
-  #   dest:
-  #     provider: s3
-  #     path: movies
-  #   name: movie
-  #   config:
-  #     compression_override: none
+    name: dead_cells

@@ -61,8 +61,8 @@ lib is renamed to `ingest_core` (`ingest-core/Cargo.toml:6-8`). Import as
 `ingest-cli`/`ingest-server`):
 
 - `enqueue`, `RunConfig`, `TomlRawConfig`
-- `JobStatus`, `JobStatusFilter`, `SourceAuth`
-- `ToolError`
+- `JobState` / `JobStatus` (alias), `JobStatusFilter`, `SourceAuth`, `ResolvedSourceAuth`
+- `CoreError` (alias `ToolError`)
 - `JobEffect`, `JobOutcome`
 - `AppConfig`, `OutputFormat`
 - `MongoService`, `Provider`
@@ -79,15 +79,13 @@ Every CLI subcommand except `server` proxies through a gRPC server at
 The server auto-starts a worker via `Worker::new(...).spawn()`
 (`ingest-core/src/grpc/server.rs:528-529`).
 
-`ffmpeg_next::init().ok()` is called in `ingest-cli/src/commands.rs:212`
-(`handle_server`) and in `ingest-core/src/grpc/server.rs:505` (`serve()`).
-The `ingest-server` binary itself does not call it directly — it goes
-through `ingest_core::grpc::serve`.
+`ffmpeg_next::init().ok()` is now called only in
+`ingest-core/src/grpc/server.rs` (`serve()`). `ingest-cli` and `ingest-server`
+no longer link `ffmpeg-next` directly.
 
-**Follow mode is the only path that bypasses gRPC.** `ingest run` subscribes
-to `jobs:progress:<id>` Redis pubsub channels from the CLI process
-(`ingest-cli/src/commands.rs:155-160`) — requires `REDIS_URI` in the CLI's
-environment. Use `--no-follow` to skip the Redis dependency on the client.
+**The CLI is a pure gRPC client.** Follow mode uses the server-streaming
+`WatchBatch` RPC (subscribe-then-check on the server), so `ingest run` no
+longer needs `REDIS_URI` or a direct Redis connection in the CLI process.
 
 ## Architecture
 
@@ -97,16 +95,22 @@ Two-phase pipeline: **enqueue** (`bootstrap::enqueue` at
 dequeue → download → dedup → compress → store). Both phases share
 `AppConfig`.
 
-**Worker startup** (in `ingest-core/src/worker/worker.rs:60-86`) runs
-`recover_orphaned_jobs()` then `cleanup_orphaned_chunks()` before joining
-the scheduler loop. Construct via `Worker::new(services, shutdown, worker_id)`
-and call `.spawn()`.
+**Worker startup** (in `ingest-core/src/worker/worker.rs`) runs
+`recover_orphaned_jobs()` before joining the scheduler loop; recovered jobs
+are mirrored to Mongo. Parents in `awaiting_chunks` are not re-enqueued
+(their chunks continue independently). Construct via
+`Worker::new(services, shutdown, worker_id)` and call `.spawn()`.
 
 `Worker::new` consumes an `Arc<Shutdown>` whose `Shutdown::install()`
-(`ingest-core/src/worker/shutdown.rs:17`) registers a single SIGINT handler
-that calls `redis.delete_all_running()` then flips the shutdown flag.
-Don't wire `tokio::signal::ctrl_c()` anywhere else — there should be one
-process-wide handler.
+(`ingest-core/src/worker/shutdown.rs`) registers a single SIGINT handler
+that flips an atomic flag **and** a `tokio::sync::watch` channel (used by
+Tonic). Do not wire `tokio::signal::ctrl_c()` anywhere else — there should
+be one process-wide handler.
+
+**Canonical state machine**: `JobState` (`domain/status.rs`) is flat and
+lowercase in both Mongo and Redis. Mongo is authoritative for durable
+status/timestamps; Redis holds queue entries, leases and the per-parent
+`jobs:chunk_tracker:<parent_id>` hash.
 
 **Scheduler dispatch** is in `ingest-core/src/handlers/scheduler.rs`. Job
 results come back as one of three `JobOutcome` variants (`job/job_outcome.rs`):
@@ -129,10 +133,10 @@ pub enum JobEffect {
 **Heartbeat**: every executing job is registered with the
 `HeartbeatSupervisor` (`services/heartbeat.rs`), which renews the
 `jobs:running:<id>` lease every 10s via a 10s ticker
-(`heartbeat.rs:28`). On SIGINT, `delete_all_running()`
-(`services/redis.rs:459`) clears every `jobs:running:*` key so the next
-worker's `recover_orphaned_jobs` picks them up immediately instead of
-waiting for the TTL.
+(`heartbeat.rs:28`). On SIGINT the server first awaits the worker drain
+(bounded by `shutdown_grace_secs`), then calls `delete_all_running()` so
+only genuinely abandoned leases are cleared. Deleting leases *before* the
+drain would let a second worker steal jobs that are still running.
 
 > **Drift**: `.ingest/config.toml` says "heartbeat refreshes every 30s" but
 > the code is 10s. The TOML comment is the stale one.
@@ -162,8 +166,8 @@ derived from `INGEST_WORKER_ID` env or `crc32(hostname+pid)`
 **Other shard-aware operations** iterate all shards explicitly:
 - `cancel_job` / `cancel_batch_jobs` — pipeline `ZREM` across all shard keys
   (both now take `shard_count: u32` — `redis.rs:484`, `redis.rs:508`).
-- `recover_orphaned_jobs` — re-enqueues orphaned jobs to the correct shard
-  via `compute_shard`.
+- `recover_orphaned_jobs` — re-enqueues orphaned jobs to the correct shard;
+  chunk jobs are routed by `parent_job_id` (not their own ID).
 - `promote_due_delayed` — encodes the shard in the delayed-queue score and
   promotes back to the correct shard.
 
@@ -254,8 +258,8 @@ via the `tokio::select!` at `main.rs:85-108`).
 `ingest-core/build.rs`. Server impl: `ingest_core::grpc::serve()`.
 
 RPCs: `Enqueue`, `GetBatchStatus`, `GetJobStatus`, `ListJobs`, `CancelJob`,
-`CancelBatch`, `RetryJob`, `ListFiles`, `GetFile`, `DownloadFile`. There is
-**no** `DeleteFile` RPC.
+`CancelBatch`, `RetryJob`, `ListFiles`, `GetFile`, `DownloadFile`,
+`WatchBatch` (server-streaming progress). There is **no** `DeleteFile` RPC.
 
 TOML config path: `INGEST_CONFIG` env (default `.ingest/config.toml`).
 
@@ -263,9 +267,7 @@ TOML config path: `INGEST_CONFIG` env (default `.ingest/config.toml`).
 
 Documented in README, but two are misleading:
 
-- `ingest files delete <hash>` — exists in clap but the handler just prints
-  `"Delete not yet implemented via gRPC"` (`ingest-cli/src/commands.rs:476`).
-  Don't promise file deletion.
+- `ingest files delete` — removed entirely (there is no `DeleteFile` RPC).
 - `ingest status jobs` — filter values: `pending`, `running`, `completed`,
   `failed`, `retrying`, `cancelled` (matches `JobStatus` in
   `domain/status.rs:14-21`).

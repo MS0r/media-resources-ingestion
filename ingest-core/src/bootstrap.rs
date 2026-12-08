@@ -2,6 +2,7 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::{
+    domain::JobState,
     error::ToolError,
     job::{Batch, FileJob, JobStatus},
     models::{AppConfig, Destination, Resource, ResourceLevelConfig},
@@ -42,6 +43,36 @@ fn parent_values(mut res: Resource, config: &AppConfig) -> (Resource, i32) {
 }
 
 pub async fn enqueue(config: &AppConfig, resources: &[Resource]) -> Result<String, ToolError> {
+    let redis_service = RedisService::new(
+        &config.redis_uri,
+        config.running_job_ttl_secs,
+        config.max_retries,
+        config.backoff_secs.clone(),
+    )
+    .map_err(|e| {
+        tracing::error!("Failed to connect to Redis: {}", e);
+        ToolError::RedisError(e)
+    })?;
+
+    let mongo_service = MongoService::new(
+        &config.mongo_uri,
+        config.mongo_pool_min,
+        config.mongo_pool_max,
+    )
+    .await?;
+
+    enqueue_with_services(config, resources, &redis_service, &mongo_service).await
+}
+
+/// Enqueue using already-constructed services. The gRPC server uses this so
+/// `Enqueue` does not rebuild Mongo/Redis pools and re-run index creation on
+/// every request.
+pub async fn enqueue_with_services(
+    config: &AppConfig,
+    resources: &[Resource],
+    redis_service: &RedisService,
+    mongo_service: &MongoService,
+) -> Result<String, ToolError> {
     tracing::info!(resources = resources.len(), "Config loaded");
 
     if resources.is_empty() {
@@ -64,28 +95,18 @@ pub async fn enqueue(config: &AppConfig, resources: &[Resource]) -> Result<Strin
         return Ok(String::new());
     }
 
-    let redis_service = match RedisService::new(
-        &config.redis_uri,
-        config.running_job_ttl_secs,
-        config.max_retries,
-        config.backoff_secs.clone(),
-    ) {
-        Ok(svc) => {
-            tracing::info!(url = %config.redis_uri, "Redis connected");
-            svc
+    if config.max_pending_jobs > 0 {
+        let pending = mongo_service
+            .count_jobs_with_status(JobState::Pending)
+            .await?;
+        let requested = resources.len() as u64;
+        if pending + requested > config.max_pending_jobs as u64 {
+            return Err(ToolError::ValidationError(format!(
+                "Enqueue would exceed scheduler.max_pending_jobs ({} pending + {} new > {})",
+                pending, requested, config.max_pending_jobs
+            )));
         }
-        Err(e) => {
-            tracing::error!("Failed to connect to Redis: {}", e);
-            return Err(ToolError::RedisError(e));
-        }
-    };
-
-    let mongo_service = MongoService::new(
-        &config.mongo_uri,
-        config.mongo_pool_min,
-        config.mongo_pool_max,
-    )
-    .await?;
+    }
 
     let temp_dir = &config.temp_dir;
     tokio::fs::create_dir_all(temp_dir).await?;
@@ -121,6 +142,10 @@ pub async fn enqueue(config: &AppConfig, resources: &[Resource]) -> Result<Strin
             updated_at: chrono::Utc::now(),
             file_hash: None,
             error: None,
+            worker_id: None,
+            started_at: None,
+            finished_at: None,
+            retry_after: None,
             chunk_size: Some(config.chunk_size.clone()),
         };
         batch.job_ids.push(file_job._id.clone());
@@ -138,10 +163,15 @@ pub async fn enqueue(config: &AppConfig, resources: &[Resource]) -> Result<Strin
     Ok(batch_id)
 }
 
-/// Perform a preflight check on a URL (HEAD request for HTTP/HTTPS)
+/// Perform a preflight check on a URL (HEAD request for HTTP/HTTPS).
 pub async fn preflight_url(url: &Url) -> Result<String, String> {
+    let client = wreq::Client::new();
+    preflight_url_with_client(url, &client).await
+}
+
+async fn preflight_url_with_client(url: &Url, client: &wreq::Client) -> Result<String, String> {
     if url.scheme() == "http" || url.scheme() == "https" {
-        let response = wreq::Client::new()
+        let response = client
             .head(url.as_str())
             .send()
             .await
@@ -180,13 +210,14 @@ async fn validate_dry_run(resources: &[Resource]) -> Result<(), ToolError> {
     println!("Found {} resources to validate\n", resources.len());
 
     let mut all_valid = true;
+    let client = wreq::Client::new();
 
     for resource in resources {
         print!("  Checking {} ... ", resource.url);
         use std::io::Write;
         std::io::stdout().flush().ok();
 
-        match preflight_url(&resource.url).await {
+        match preflight_url_with_client(&resource.url, &client).await {
             Ok(info) => {
                 println!("OK ({info})");
             }

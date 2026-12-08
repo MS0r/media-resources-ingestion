@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use serde::Deserialize;
-use std::{env::var as env_var, time::Instant};
+use std::{env::var as env_var, sync::Arc, time::Instant};
 use tokio::sync::Mutex;
 
 use crate::error::ToolError;
@@ -21,6 +21,7 @@ pub struct OAuthTokenProvider {
     token_url: String,
     name: &'static str,
     cached_token: Mutex<Option<CachedToken>>,
+    client: Arc<wreq::Client>,
 }
 
 struct CachedToken {
@@ -54,7 +55,15 @@ impl OAuthTokenProvider {
             token_url,
             name,
             cached_token: Mutex::new(None),
+            client: Arc::new(wreq::Client::new()),
         }
+    }
+
+    /// Reuse the process-wide HTTP client (connection pool, TLS sessions,
+    /// DNS cache) for token refreshes.
+    pub fn with_client(mut self, client: Arc<wreq::Client>) -> Self {
+        self.client = client;
+        self
     }
 
     /// Build the provider from environment variables.
@@ -119,7 +128,7 @@ impl OAuthTokenProvider {
     }
 
     async fn refresh(&self) -> Result<String, ToolError> {
-        let client = wreq::Client::new();
+        let client = &self.client;
         let params = [
             ("client_id", self.client_id.as_str()),
             ("client_secret", self.client_secret.as_str()),

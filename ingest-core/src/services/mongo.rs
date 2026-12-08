@@ -1,48 +1,62 @@
 use crate::{
-    domain::JobStatusFilter,
+    domain::{JobState, JobStatusFilter},
     error::ToolError,
-    job::{Batch, ChunkJob, FileJob, JobStatus},
+    job::{Batch, ChunkJob, FileJob},
     models::Metadata,
 };
-use bb8::Pool;
-use bb8_mongodb::MongodbConnectionManager;
 use chrono::Utc;
 use futures_util::stream::StreamExt;
 use mongodb::{
-    Client, Collection, IndexModel,
-    bson::{DateTime, doc, serialize_to_bson},
+    Client, Collection, Database, IndexModel,
+    bson::{Bson, DateTime, Document, doc, serialize_to_bson},
     options::{ClientOptions, IndexOptions},
 };
 use std::future::Future;
 use std::time::Duration;
 
-type MongoPool = Pool<MongodbConnectionManager>;
+/// State fields that are only relevant while a job is in a non-terminal state.
+/// They are unset on completion/failure so `ingest status` never shows stale
+/// retry metadata.
+const TRANSIENT_FIELDS: [&str; 2] = ["retry_after", "worker_id"];
 
-pub enum UpsertResult {
-    Inserted,
-    Duplicate(Box<Metadata>),
+/// BSON datetime for `Metadata` fields (which use `bson::DateTime`).
+fn bson_now() -> DateTime {
+    DateTime::now()
+}
+
+/// Job struct fields use `chrono::DateTime<Utc>`, which serde stores as an
+/// RFC 3339 string. Writing a BSON date instead makes reads fail with
+/// "expected an RFC 3339 formatted date and time string".
+fn now_string() -> String {
+    Utc::now().to_rfc3339()
 }
 
 #[derive(Clone)]
 pub struct MongoService {
-    pool: MongoPool,
+    db: Database,
 }
 
 impl MongoService {
-    pub async fn new(uri: &str, pool_min: u32, pool_max: u32) -> Result<Self, bb8_mongodb::Error> {
-        let client_options = ClientOptions::parse(uri).await?;
+    pub async fn new(
+        uri: &str,
+        pool_min: u32,
+        pool_max: u32,
+    ) -> Result<Self, mongodb::error::Error> {
+        // `mongodb::Client` already owns an internal connection pool and is
+        // cheap to clone. Wrapping it in a second pool (bb8) created a
+        // pool-of-pools and a connection per checkout — configure the driver
+        // pool directly instead.
+        let mut client_options = ClientOptions::parse(uri).await?;
+        client_options.min_pool_size = Some(pool_min);
+        client_options.max_pool_size = Some(pool_max);
+        client_options.app_name = Some("ingest".to_string());
 
-        let client = Client::with_options(client_options.clone())?;
-        let metadata_coll = client
-            .database("ingestion")
-            .collection::<Metadata>("files_metadata");
-        let _batches_coll = client.database("ingestion").collection::<Batch>("batches");
-        let files_jobs_coll = client
-            .database("ingestion")
-            .collection::<FileJob>("files_jobs");
-        let chunks_jobs_coll = client
-            .database("ingestion")
-            .collection::<ChunkJob>("chunks_jobs");
+        let client = Client::with_options(client_options)?;
+        let db = client.database("ingestion");
+
+        let metadata_coll = db.collection::<Metadata>("files_metadata");
+        let files_jobs_coll = db.collection::<FileJob>("files_jobs");
+        let chunks_jobs_coll = db.collection::<ChunkJob>("chunks_jobs");
 
         let file_hash_index = IndexModel::builder()
             .keys(doc! { "file_hash": 1 })
@@ -54,7 +68,6 @@ impl MongoService {
         let provider_index = IndexModel::builder()
             .keys(doc! { "storage_provider": 1 })
             .build();
-
         let original_url_index = IndexModel::builder()
             .keys(doc! { "original_url": 1 })
             .build();
@@ -65,16 +78,17 @@ impl MongoService {
         metadata_coll.create_index(original_url_index).await?;
 
         let batch_id = IndexModel::builder().keys(doc! { "batch_id": 1 }).build();
-
         files_jobs_coll.create_index(batch_id).await?;
+
+        let job_status = IndexModel::builder().keys(doc! { "status": 1 }).build();
+        files_jobs_coll.create_index(job_status).await?;
 
         let parent_job_id_index = IndexModel::builder()
             .keys(doc! { "parent_job_id": 1 })
             .build();
-
         chunks_jobs_coll.create_index(parent_job_id_index).await?;
 
-        // TTL: auto-delete chunk job rows after 7 days
+        // TTL: auto-delete chunk job rows after 7 days.
         let chunk_ttl_index = IndexModel::builder()
             .keys(doc! { "updated_at": 1 })
             .options(
@@ -83,29 +97,13 @@ impl MongoService {
                     .build(),
             )
             .build();
-
         chunks_jobs_coll.create_index(chunk_ttl_index).await?;
 
-        let connection_manager = MongodbConnectionManager::new(client_options, "ingestion");
-        let pool = Pool::builder()
-            .min_idle(Some(pool_min))
-            .max_size(pool_max)
-            .connection_timeout(Duration::from_secs(10))
-            .idle_timeout(Some(Duration::from_secs(60)))
-            .max_lifetime(Some(Duration::from_secs(300)))
-            .build(connection_manager)
-            .await?;
-
-        Ok(Self { pool })
+        Ok(Self { db })
     }
 
-    async fn client(
-        &self,
-    ) -> Result<
-        bb8::PooledConnection<'_, MongodbConnectionManager>,
-        bb8::RunError<bb8_mongodb::Error>,
-    > {
-        self.pool.get().await
+    pub fn database(&self) -> &Database {
+        &self.db
     }
 
     pub async fn with_collection<T, F, R>(&self, name: &str, f: F) -> Result<R, ToolError>
@@ -117,22 +115,39 @@ impl MongoService {
             Box<dyn Future<Output = Result<R, mongodb::error::Error>> + Send + 'a>,
         >,
     {
-        let conn = self.client().await?;
-        let coll: Collection<T> = conn.collection(name);
+        let coll: Collection<T> = self.db.collection(name);
         f(&coll).await.map_err(ToolError::MongoError)
     }
 
+    fn transition_update(status: JobState, extra_set: Document, unset: bool) -> Document {
+        let mut set = doc! {
+            "status": status.as_str(),
+            "updated_at": now_string(),
+        };
+        for (k, v) in extra_set {
+            set.insert(k, v);
+        }
+        let mut update = doc! { "$set": set };
+        if unset {
+            let mut unset_doc = Document::new();
+            for field in TRANSIENT_FIELDS {
+                unset_doc.insert(field, "");
+            }
+            update.insert("$unset", unset_doc);
+        }
+        update
+    }
+
+    /// Upsert the full metadata **after** the payload has been uploaded and
+    /// atomically increment the dedup reference count. There is deliberately
+    /// no pre-upload placeholder: a failed upload must never poison future
+    /// dedup checks.
     pub async fn complete_job(
         self: &MongoService,
         metadata: Metadata,
         job_id: &str,
     ) -> Result<(), ToolError> {
-        let client = self.client().await?;
-
-        // Upsert the full metadata. $set (not insert_one) avoids conflicts with
-        // the placeholder created by upsert_file_metadata, and does NOT touch
-        // duplicate_reference_count (which is owned by upsert_file_metadata).
-        let collection: Collection<Metadata> = client.collection("files_metadata");
+        let collection: Collection<Metadata> = self.db.collection("files_metadata");
         let update = doc! { "$set": {
             "original_url": metadata.original_url.to_string(),
             "storage_provider": metadata.storage_provider.to_string(),
@@ -141,90 +156,42 @@ impl MongoService {
             "compressed_file_size": metadata.compressed_file_size.map(|c| c as i64),
             "compression_ratio": metadata.compression_ratio,
             "mime_type": &metadata.mime_type,
-            "chunk_manifest": serialize_to_bson(&metadata.chunk_manifest)?,
+            "chunk_manifest": match &metadata.chunk_manifest {
+                Some(m) => serialize_to_bson(m)?,
+                None => Bson::Null,
+            },
             "upload_date": serialize_to_bson(&metadata.upload_date)?,
-        }};
+            "update_date": bson_now(),
+        }, "$inc": { "duplicate_reference_count": 1i32 } };
         collection
             .update_one(doc! { "file_hash": &metadata.file_hash }, update)
             .upsert(true)
             .await?;
 
-        // FileJob status update -- always runs (idempotent).
-        let complete_job = serialize_to_bson(&JobStatus::Completed {
-            finished_at: Utc::now(),
-        })?;
-        let jobs_collection: Collection<FileJob> = client.collection("files_jobs");
+        // FileJob status update — always runs (idempotent).
+        let jobs_collection: Collection<FileJob> = self.db.collection("files_jobs");
         jobs_collection
             .update_one(
                 doc! { "_id": job_id },
-                doc! { "$set": { "status": complete_job, "file_hash": metadata.file_hash } },
+                Self::transition_update(
+                    JobState::Completed,
+                    doc! { "file_hash": metadata.file_hash, "finished_at": now_string() },
+                    true,
+                ),
             )
             .await?;
 
         Ok(())
     }
 
-    pub async fn upsert_file_metadata(&self, file_hash: &str) -> Result<UpsertResult, ToolError> {
-        use mongodb::options::{FindOneAndUpdateOptions, ReturnDocument};
-
-        let client = self.client().await?;
-        let collection: Collection<Metadata> = client.collection("files_metadata");
-
-        let filter = doc! { "file_hash": file_hash };
-        let update = doc! {
-            "$inc": { "duplicate_reference_count": 1i32 },
-            "$set": { "update_date": DateTime::now() },
-            "$setOnInsert": {
-                // Minimal placeholder fields so Metadata deserialization succeeds
-                // when find_one_and_update returns the upserted document.
-                // These are overwritten by complete_job's full metadata update.
-                //
-                // `duplicate_reference_count` must NOT appear here: it is
-                // already covered by the `$inc` above (which initializes the
-                // field to 1 on insert), and listing it in both operators
-                // makes MongoDB reject the update with error code 40
-                // (ConflictingUpdateOperators).
-                "original_url": "placeholder://pending",
-                "storage_provider": "local",
-                "storage_path": "",
-                "original_file_size": 0i64,
-                "mime_type": "",
-                "upload_date": DateTime::now(),
-            },
-        };
-
-        let opts = FindOneAndUpdateOptions::builder()
-            .upsert(true)
-            .return_document(ReturnDocument::After)
-            .build();
-
-        let doc = collection
-            .find_one_and_update(filter, update)
-            .with_options(opts)
-            .await?
-            .ok_or_else(|| {
-                ToolError::Message(
-                    "find_one_and_update with upsert returned no document".to_string(),
-                )
-            })?;
-
-        if doc.duplicate_reference_count == 1 {
-            Ok(UpsertResult::Inserted)
-        } else {
-            Ok(UpsertResult::Duplicate(Box::new(doc)))
-        }
-    }
-
     pub async fn save_batch(&self, batch: &Batch) -> Result<(), ToolError> {
-        let client = self.client().await?;
-        let collection: Collection<Batch> = client.collection("batches");
+        let collection: Collection<Batch> = self.db.collection("batches");
         collection.insert_one(batch).await?;
         Ok(())
     }
 
     pub async fn save_file_job(&self, file_job: &FileJob) -> Result<(), ToolError> {
-        let client = self.client().await?;
-        let collection: Collection<FileJob> = client.collection("files_jobs");
+        let collection: Collection<FileJob> = self.db.collection("files_jobs");
         match collection.insert_one(file_job).await {
             Ok(_) => Ok(()),
             Err(e) if e.to_string().contains("E11000 duplicate key error") => {
@@ -235,47 +202,219 @@ impl MongoService {
     }
 
     pub async fn get_batch(&self, batch_id: &str) -> Result<Option<Batch>, ToolError> {
-        let client = self.client().await?;
-        let collection: Collection<Batch> = client.collection("batches");
+        let collection: Collection<Batch> = self.db.collection("batches");
         let batch = collection.find_one(doc! { "_id": batch_id }).await?;
         Ok(batch)
     }
 
+    /// Derive a batch's status from its child jobs. The batch document itself
+    /// is intentionally not mutated by workers (single writer = the query
+    /// path), which eliminates the old "inherited Pending forever" drift.
+    pub async fn derive_batch_status(&self, batch: &Batch) -> Result<JobState, ToolError> {
+        if batch.job_ids.is_empty() {
+            return Ok(JobState::Pending);
+        }
+        let collection: Collection<Document> = self.db.collection("files_jobs");
+        let mut cursor = collection
+            .find(doc! { "batch_id": &batch._id })
+            .projection(doc! { "status": 1 })
+            .await?;
+
+        let mut total = 0usize;
+        let mut completed = 0usize;
+        let mut cancelled = 0usize;
+        let mut failed = 0usize;
+        let mut pending = 0usize;
+        let mut retrying = 0usize;
+        let mut active = 0usize;
+
+        while let Some(doc) = cursor.next().await {
+            let doc = doc?;
+            let Some(raw) = doc.get_str("status").ok() else {
+                continue;
+            };
+            total += 1;
+            match raw {
+                "completed" => completed += 1,
+                "cancelled" => cancelled += 1,
+                "failed" => failed += 1,
+                "retrying" => retrying += 1,
+                "running" | "awaiting_chunks" => active += 1,
+                _ => pending += 1,
+            }
+        }
+
+        if total == 0 {
+            return Ok(JobState::Pending);
+        }
+        if active > 0 {
+            Ok(JobState::Running)
+        } else if retrying > 0 {
+            Ok(JobState::Retrying)
+        } else if pending > 0 {
+            Ok(JobState::Pending)
+        } else if failed > 0 {
+            Ok(JobState::Failed)
+        } else if cancelled == total {
+            Ok(JobState::Cancelled)
+        } else if completed == total {
+            Ok(JobState::Completed)
+        } else {
+            // Mixed completed + cancelled.
+            Ok(JobState::Cancelled)
+        }
+    }
+
     pub async fn get_file_job(&self, job_id: &str) -> Result<Option<FileJob>, ToolError> {
-        let client = self.client().await?;
-        let collection: Collection<FileJob> = client.collection("files_jobs");
+        let collection: Collection<FileJob> = self.db.collection("files_jobs");
         let job = collection.find_one(doc! { "_id": job_id }).await?;
         Ok(job)
     }
 
     pub async fn save_chunk_job(&self, chunk_job: ChunkJob) -> Result<(), ToolError> {
-        let client = self.client().await?;
-        let collection: Collection<ChunkJob> = client.collection("chunks_jobs");
+        let collection: Collection<ChunkJob> = self.db.collection("chunks_jobs");
         collection.insert_one(chunk_job).await?;
         Ok(())
     }
 
     pub async fn get_chunk_job(&self, job_id: &str) -> Result<Option<ChunkJob>, ToolError> {
-        let client = self.client().await?;
-        let collection: Collection<ChunkJob> = client.collection("chunks_jobs");
+        let collection: Collection<ChunkJob> = self.db.collection("chunks_jobs");
         let job = collection.find_one(doc! { "_id": job_id }).await?;
         Ok(job)
     }
 
     pub async fn complete_chunk_job(&self, job_id: &str) -> Result<(), ToolError> {
-        let client = self.client().await?;
-        let collection: Collection<ChunkJob> = client.collection("chunks_jobs");
-
-        let complete_job = serialize_to_bson(&JobStatus::Completed {
-            finished_at: Utc::now(),
-        })?;
+        let collection: Collection<ChunkJob> = self.db.collection("chunks_jobs");
         collection
             .update_one(
                 doc! { "_id": job_id },
-                doc! { "$set": { "status": complete_job } },
+                Self::transition_update(
+                    JobState::Completed,
+                    doc! { "finished_at": now_string() },
+                    true,
+                ),
             )
             .await?;
+        Ok(())
+    }
 
+    /// Mark a dequeued file job as Running in Mongo. This closes the old drift
+    /// where Mongo stayed `pending` for the whole execution.
+    pub async fn mark_file_job_running(
+        &self,
+        job_id: &str,
+        worker_id: &str,
+    ) -> Result<(), ToolError> {
+        let collection: Collection<FileJob> = self.db.collection("files_jobs");
+        collection
+            .update_one(
+                doc! { "_id": job_id },
+                Self::transition_update(
+                    JobState::Running,
+                    doc! { "worker_id": worker_id, "started_at": now_string() },
+                    false,
+                ),
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn mark_chunk_job_running(
+        &self,
+        job_id: &str,
+        worker_id: &str,
+    ) -> Result<(), ToolError> {
+        let collection: Collection<ChunkJob> = self.db.collection("chunks_jobs");
+        collection
+            .update_one(
+                doc! { "_id": job_id },
+                Self::transition_update(
+                    JobState::Running,
+                    doc! { "worker_id": worker_id, "started_at": now_string() },
+                    false,
+                ),
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn mark_job_retrying(
+        &self,
+        job_id: &str,
+        retry_count: u8,
+        retry_after: chrono::DateTime<Utc>,
+    ) -> Result<(), ToolError> {
+        let collection: Collection<FileJob> = self.db.collection("files_jobs");
+        collection
+            .update_one(
+                doc! { "_id": job_id },
+                Self::transition_update(
+                    JobState::Retrying,
+                    doc! {
+                        "retry_count": retry_count as i32,
+                        "retry_after": retry_after.to_rfc3339(),
+                    },
+                    false,
+                ),
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn mark_chunk_job_retrying(
+        &self,
+        job_id: &str,
+        retry_count: u8,
+        retry_after: chrono::DateTime<Utc>,
+    ) -> Result<(), ToolError> {
+        let collection: Collection<ChunkJob> = self.db.collection("chunks_jobs");
+        collection
+            .update_one(
+                doc! { "_id": job_id },
+                Self::transition_update(
+                    JobState::Retrying,
+                    doc! {
+                        "retry_count": retry_count as i32,
+                        "retry_after": retry_after.to_rfc3339(),
+                    },
+                    false,
+                ),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Parent file job has spawned chunks and is waiting for them to finish.
+    pub async fn mark_job_awaiting_chunks(&self, job_id: &str) -> Result<(), ToolError> {
+        let collection: Collection<FileJob> = self.db.collection("files_jobs");
+        collection
+            .update_one(
+                doc! { "_id": job_id },
+                Self::transition_update(JobState::AwaitingChunks, doc! {}, true),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Recovery path: return a job to Pending after an orphaned lease.
+    pub async fn mark_job_pending(&self, job_id: &str, chunk: bool) -> Result<(), ToolError> {
+        if chunk {
+            let collection: Collection<ChunkJob> = self.db.collection("chunks_jobs");
+            collection
+                .update_one(
+                    doc! { "_id": job_id },
+                    Self::transition_update(JobState::Pending, doc! {}, true),
+                )
+                .await?;
+        } else {
+            let collection: Collection<FileJob> = self.db.collection("files_jobs");
+            collection
+                .update_one(
+                    doc! { "_id": job_id },
+                    Self::transition_update(JobState::Pending, doc! {}, true),
+                )
+                .await?;
+        }
         Ok(())
     }
 
@@ -284,13 +423,13 @@ impl MongoService {
         filter_status: Option<JobStatusFilter>,
         limit: usize,
     ) -> Result<Vec<FileJob>, ToolError> {
-        let client = self.client().await?;
-        let collection: Collection<FileJob> = client.collection("files_jobs");
+        let collection: Collection<FileJob> = self.db.collection("files_jobs");
 
         let mut filter = doc! {};
         if let Some(status) = filter_status {
-            let status_field = status.mongo_field();
-            filter.insert(status_field, doc! {"$exists" : true});
+            // Flat representation — the old `status.<variant>: {$exists}`
+            // query never matched anything.
+            filter.insert("status", status.as_str());
         }
 
         let mut cursor = collection.find(filter).limit(limit as i64).await?;
@@ -307,8 +446,7 @@ impl MongoService {
         provider_filter: Option<&str>,
         limit: usize,
     ) -> Result<Vec<Metadata>, ToolError> {
-        let client = self.client().await?;
-        let collection: Collection<Metadata> = client.collection("files_metadata");
+        let collection: Collection<Metadata> = self.db.collection("files_metadata");
 
         let mut filter = doc! {};
         if let Some(mime) = mime_filter {
@@ -327,85 +465,150 @@ impl MongoService {
     }
 
     pub async fn file_exists(&self, file_hash: &str) -> Result<bool, ToolError> {
-        let client = self.client().await?;
-        let collection: Collection<Metadata> = client.collection("files_metadata");
+        let collection: Collection<Metadata> = self.db.collection("files_metadata");
         let count = collection
             .count_documents(doc! { "file_hash": file_hash })
             .await?;
         Ok(count > 0)
     }
 
+    /// Count file jobs currently in the given state. Used to enforce
+    /// `scheduler.max_pending_jobs`.
+    pub async fn count_jobs_with_status(&self, status: JobState) -> Result<u64, ToolError> {
+        let collection: Collection<FileJob> = self.db.collection("files_jobs");
+        let count = collection
+            .count_documents(doc! { "status": status.as_str() })
+            .await?;
+        Ok(count)
+    }
+
     pub async fn get_file_metadata(&self, file_hash: &str) -> Result<Option<Metadata>, ToolError> {
-        let client = self.client().await?;
-        let collection: Collection<Metadata> = client.collection("files_metadata");
+        let collection: Collection<Metadata> = self.db.collection("files_metadata");
         let file = collection.find_one(doc! { "file_hash": file_hash }).await?;
         Ok(file)
     }
 
-    pub async fn cancel_batch_jobs(&self, batch_id: &str) -> Result<usize, ToolError> {
-        let client = self.client().await?;
-        let collection: Collection<FileJob> = client.collection("files_jobs");
+    /// Whether a dedup hit refers to a *materialised* file (real upload),
+    /// not a legacy placeholder left by an interrupted pre-upload insert.
+    pub async fn find_materialised_file(
+        &self,
+        file_hash: &str,
+    ) -> Result<Option<Metadata>, ToolError> {
+        Ok(self
+            .get_file_metadata(file_hash)
+            .await?
+            .filter(|m| !m.storage_path.is_empty()))
+    }
 
-        let pending_job = serialize_to_bson(&JobStatus::Pending)?;
+    pub async fn cancel_batch_jobs(&self, batch_id: &str) -> Result<usize, ToolError> {
+        let collection: Collection<FileJob> = self.db.collection("files_jobs");
+
         let result = collection
-            .delete_many(doc! { "batch_id": batch_id, "status": pending_job })
+            .update_many(
+                doc! {
+                    "batch_id": batch_id,
+                    "status": { "$in": ["pending", "retrying"] },
+                },
+                Self::transition_update(
+                    JobState::Cancelled,
+                    doc! { "finished_at": now_string() },
+                    true,
+                ),
+            )
             .await?;
-        Ok(result.deleted_count as usize)
+        Ok(result.modified_count as usize)
     }
 
     pub async fn cancel_job(&self, job_id: &str) -> Result<bool, ToolError> {
-        let client = self.client().await?;
-        let collection: Collection<FileJob> = client.collection("files_jobs");
-
-        let result = collection
-            .delete_one(doc! { "_id": job_id, "status": "pending" })
-            .await?;
-        Ok(result.deleted_count > 0)
-    }
-
-    pub async fn retry_failed_job(&self, job_id: &str) -> Result<bool, ToolError> {
-        let client = self.client().await?;
-        let collection: Collection<FileJob> = client.collection("files_jobs");
-
-        let pending_job = serialize_to_bson(&JobStatus::Pending)?;
+        let collection: Collection<FileJob> = self.db.collection("files_jobs");
 
         let result = collection
             .update_one(
-                doc! { "_id": job_id, "status.failed" : doc! {"$exists" : true} },
-                doc! { "$set": { "status": pending_job, "retry_count": 0 } },
+                doc! {
+                    "_id": job_id,
+                    "status": { "$in": ["pending", "retrying"] },
+                },
+                Self::transition_update(
+                    JobState::Cancelled,
+                    doc! { "finished_at": now_string() },
+                    true,
+                ),
             )
             .await?;
         Ok(result.modified_count > 0)
     }
 
-    /// Mark a job as completed without inserting metadata (e.g. for duplicates).
+    pub async fn retry_failed_job(&self, job_id: &str) -> Result<bool, ToolError> {
+        let collection: Collection<FileJob> = self.db.collection("files_jobs");
+
+        let result = collection
+            .update_one(
+                doc! { "_id": job_id, "status": "failed" },
+                doc! {
+                    "$set": {
+                        "status": JobState::Pending.as_str(),
+                        "retry_count": 0i32,
+                        "updated_at": now_string(),
+                    },
+                    "$unset": {
+                        "error": "",
+                        "finished_at": "",
+                        "retry_after": "",
+                        "worker_id": "",
+                    },
+                },
+            )
+            .await?;
+        Ok(result.modified_count > 0)
+    }
+
+    /// Mark a job as completed without inserting metadata (duplicate case).
     pub async fn mark_job_completed(&self, job_id: &str) -> Result<(), ToolError> {
-        let client = self.client().await?;
-        let complete_status = serialize_to_bson(&JobStatus::Completed {
-            finished_at: Utc::now(),
-        })?;
-        let jobs_collection: Collection<FileJob> = client.collection("files_jobs");
+        let jobs_collection: Collection<FileJob> = self.db.collection("files_jobs");
         jobs_collection
             .update_one(
                 doc! { "_id": job_id },
-                doc! { "$set": { "status": complete_status } },
+                Self::transition_update(
+                    JobState::Completed,
+                    doc! { "finished_at": now_string() },
+                    true,
+                ),
             )
             .await?;
         Ok(())
     }
 
     pub async fn fail_job(&self, job_id: &str, reason: &str) -> Result<(), ToolError> {
-        let client = self.client().await?;
-        let collection: Collection<FileJob> = client.collection("files_jobs");
-
-        let failed_job = serialize_to_bson(&JobStatus::Failed {
-            reason: reason.to_string(),
-            failed_at: Utc::now(),
-        })?;
+        let collection: Collection<FileJob> = self.db.collection("files_jobs");
         collection
             .update_one(
                 doc! { "_id": job_id },
-                doc! { "$set": { "status": failed_job } },
+                Self::transition_update(
+                    JobState::Failed,
+                    doc! {
+                        "error": reason,
+                        "failed_at": now_string(),
+                    },
+                    true,
+                ),
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn fail_chunk_job(&self, job_id: &str, reason: &str) -> Result<(), ToolError> {
+        let collection: Collection<ChunkJob> = self.db.collection("chunks_jobs");
+        collection
+            .update_one(
+                doc! { "_id": job_id },
+                Self::transition_update(
+                    JobState::Failed,
+                    doc! {
+                        "error": reason,
+                        "failed_at": now_string(),
+                    },
+                    true,
+                ),
             )
             .await?;
         Ok(())
@@ -415,10 +618,7 @@ impl MongoService {
     /// integration tests that want to seed MongoDB without going
     /// through the full enqueue/worker pipeline.
     pub async fn insert_test_metadata(&self, metadata: &Metadata) -> Result<(), ToolError> {
-        let client = self.client().await?;
-        let collection: Collection<Metadata> = client.collection("files_metadata");
-        // Drop any existing entry with the same hash to make the test
-        // idempotent across runs.
+        let collection: Collection<Metadata> = self.db.collection("files_metadata");
         let _ = collection
             .delete_one(doc! { "file_hash": &metadata.file_hash })
             .await;
@@ -429,8 +629,7 @@ impl MongoService {
     /// Test helper: remove a `Metadata` document by hash. Companion
     /// to `insert_test_metadata`.
     pub async fn delete_test_metadata(&self, file_hash: &str) -> Result<(), ToolError> {
-        let client = self.client().await?;
-        let collection: Collection<Metadata> = client.collection("files_metadata");
+        let collection: Collection<Metadata> = self.db.collection("files_metadata");
         collection
             .delete_one(doc! { "file_hash": file_hash })
             .await?;

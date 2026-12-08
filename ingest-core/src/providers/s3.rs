@@ -74,9 +74,7 @@ impl StorageProvider for S3Provider {
             .key(path)
             .send()
             .await?;
-        let data = output.body.collect().await?;
-        let bytes = data.into_bytes();
-        Ok(Box::new(std::io::Cursor::new(bytes.to_vec())))
+        Ok(Box::new(output.body.into_async_read()))
     }
 
     async fn health_check(&self) -> Result<(), DynError> {

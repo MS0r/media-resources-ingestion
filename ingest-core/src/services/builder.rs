@@ -24,6 +24,9 @@ pub struct Services {
     pub http: Arc<Client>,
     pub heartbeat: Arc<HeartbeatSupervisor>,
     pub config: Arc<AppConfig>,
+    /// Per-host concurrency limits (`scheduler.max_per_host`).
+    host_semaphores:
+        Arc<tokio::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Semaphore>>>>,
 }
 
 impl Services {
@@ -42,9 +45,6 @@ impl Services {
             config.backoff_secs.clone(),
         )?;
 
-        let auth_registry = Self::build_auth_registry();
-        let storage = Arc::new(ProviderCache::new(auth_registry));
-
         let mut default_headers = HeaderMap::new();
         default_headers.insert(
             ACCEPT,
@@ -61,6 +61,9 @@ impl Services {
                 .map_err(|e| ToolError::Message(format!("Failed to build HTTP client: {e}")))?,
         );
 
+        let auth_registry = Self::build_auth_registry(http.clone());
+        let storage = Arc::new(ProviderCache::new(auth_registry, http.clone()));
+
         let heartbeat = Arc::new(HeartbeatSupervisor::new());
 
         Ok(Arc::new(Self {
@@ -70,12 +73,31 @@ impl Services {
             http,
             heartbeat,
             config: Arc::new(config),
+            host_semaphores: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
         }))
     }
 
-    /// Build auth registry from environment variables.
-    /// Replaces `bootstrap::init_auth_registry()`.
-    fn build_auth_registry() -> AuthProviderRegistry {
+    /// Acquire a per-host concurrency permit. Returns `None` when
+    /// `scheduler.max_per_host` is 0 (unlimited).
+    pub async fn acquire_host_permit(
+        &self,
+        host: &str,
+    ) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let max = self.config.max_per_host;
+        if max == 0 {
+            return None;
+        }
+        let semaphore = {
+            let mut map = self.host_semaphores.lock().await;
+            map.entry(host.to_string())
+                .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(max)))
+                .clone()
+        };
+        semaphore.acquire_owned().await.ok()
+    }
+
+    /// Build auth registry from environment variables / `~/.ingest/auth.toml`.
+    fn build_auth_registry(http: Arc<Client>) -> AuthProviderRegistry {
         use crate::auth::OAuthTokenProvider;
 
         let mut registry = AuthProviderRegistry::new();
@@ -88,7 +110,7 @@ impl Services {
         ) {
             Ok(p) => {
                 tracing::info!("GDrive OAuth token provider registered");
-                registry.register("gdrive", Arc::new(p));
+                registry.register("gdrive", Arc::new(p.with_client(http.clone())));
             }
             Err(e) => {
                 tracing::debug!("GDrive OAuth not configured: {e}");
@@ -103,7 +125,7 @@ impl Services {
         ) {
             Ok(p) => {
                 tracing::info!("Dropbox OAuth token provider registered");
-                registry.register("dropbox", Arc::new(p));
+                registry.register("dropbox", Arc::new(p.with_client(http)));
             }
             Err(e) => {
                 tracing::debug!("Dropbox OAuth not configured: {e}");

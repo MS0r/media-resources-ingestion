@@ -26,6 +26,14 @@ pub struct ChunkJob {
     pub updated_at: DateTime<Utc>,
     pub chunk_hash: Option<String>,
     pub error: Option<String>,
+    #[serde(default)]
+    pub worker_id: Option<String>,
+    #[serde(default)]
+    pub started_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub finished_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub retry_after: Option<DateTime<Utc>>,
     pub url: Url,
     pub authorization: Option<String>,
     pub cookie: Option<String>,
@@ -57,6 +65,10 @@ mod tests {
             updated_at: Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap(),
             chunk_hash: None,
             error: None,
+            worker_id: None,
+            started_at: None,
+            finished_at: None,
+            retry_after: None,
             url: Url::parse("https://example.com/file.bin").unwrap(),
             authorization: None,
             cookie: None,

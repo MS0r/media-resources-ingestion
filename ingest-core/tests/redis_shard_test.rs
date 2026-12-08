@@ -26,6 +26,10 @@ fn make_file_job(id: &str, priority: i32) -> FileJob {
         updated_at: now,
         file_hash: None,
         error: None,
+        worker_id: None,
+        started_at: None,
+        finished_at: None,
+        retry_after: None,
         chunk_size: None,
     }
 }
@@ -176,4 +180,93 @@ async fn dequeue_returns_none_when_empty() {
         result.is_none(),
         "expected None when pending queue is empty"
     );
+}
+
+/// `retry_job` must insert into `jobs:delayed` with a backoff score, not
+/// immediately back into the pending queue. `promote_due_delayed` only moves
+/// it once the retry time has elapsed.
+#[tokio::test]
+async fn retry_job_honours_delayed_backoff() {
+    use redis::AsyncCommands;
+
+    let infra = common::infra().await;
+    let redis =
+        RedisService::new(&infra.redis_uri, 3600, 3, vec![1, 30, 120]).expect("redis connect");
+    redis.flush_db().await.expect("FLUSHDB failed");
+
+    let shard_count = 4;
+    let job = make_file_job("delayed-retry-job", 5);
+    redis.enqueue_file_job(&job, shard_count).await.unwrap();
+
+    let popped = redis.dequeue_job(0, shard_count).await.unwrap().unwrap();
+    assert_eq!(popped.1, job._id);
+
+    let (retry_count, retry_after) = redis
+        .retry_job(&job._id, JobKind::File, shard_count, None)
+        .await
+        .expect("retry_job");
+    assert_eq!(retry_count, 1);
+    assert!(retry_after > chrono::Utc::now());
+
+    // Nothing should be in the pending shards yet.
+    let mut conn = redis::Client::open(infra.redis_uri.as_str())
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+    let delayed: i64 = conn.zcard("jobs:delayed").await.unwrap();
+    assert_eq!(delayed, 1, "retry should land in jobs:delayed");
+    let pending: i64 = conn
+        .zcard(shard_key(compute_shard(&job._id, shard_count)))
+        .await
+        .unwrap();
+    assert_eq!(pending, 0, "retry must not be immediately runnable");
+
+    assert_eq!(
+        redis.promote_due_delayed(shard_count).await.unwrap(),
+        0,
+        "backoff has not elapsed yet"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    assert_eq!(
+        redis.promote_due_delayed(shard_count).await.unwrap(),
+        1,
+        "due delayed job should be promoted"
+    );
+    let popped = redis
+        .dequeue_job(0, shard_count)
+        .await
+        .unwrap()
+        .expect("job should be runnable after backoff");
+    assert_eq!(popped.1, job._id);
+}
+
+/// Cancelling a pending job records the terminal state in Redis instead of
+/// leaving the state hash at `pending` forever.
+#[tokio::test]
+async fn cancel_job_records_cancelled_state() {
+    use redis::AsyncCommands;
+
+    let infra = common::infra().await;
+    let redis =
+        RedisService::new(&infra.redis_uri, 3600, 3, vec![5, 30, 120]).expect("redis connect");
+    redis.flush_db().await.expect("FLUSHDB failed");
+
+    let shard_count = 4;
+    let job = make_file_job("cancel-state-job", 5);
+    redis.enqueue_file_job(&job, shard_count).await.unwrap();
+
+    let cancelled = redis.cancel_job(&job._id, shard_count).await.unwrap();
+    assert!(cancelled, "job should be removed from the queue");
+
+    let mut conn = redis::Client::open(infra.redis_uri.as_str())
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+    let status: String = conn
+        .hget(format!("jobs:state:{}", job._id), "status")
+        .await
+        .unwrap();
+    assert_eq!(status, "cancelled");
 }

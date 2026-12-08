@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use futures_util::StreamExt;
 use std::sync::Arc;
 use tokio_util::io::ReaderStream;
 
@@ -7,11 +8,15 @@ use crate::storage::{DynError, StorageProvider};
 
 pub struct DropboxProvider {
     token_provider: Arc<dyn TokenProvider>,
+    client: Arc<wreq::Client>,
 }
 
 impl DropboxProvider {
-    pub fn new(token_provider: Arc<dyn TokenProvider>) -> Self {
-        Self { token_provider }
+    pub fn new(token_provider: Arc<dyn TokenProvider>, client: Arc<wreq::Client>) -> Self {
+        Self {
+            token_provider,
+            client,
+        }
     }
 
     async fn token_string(&self) -> Result<String, DynError> {
@@ -78,7 +83,7 @@ impl StorageProvider for DropboxProvider {
         });
 
         let stream = ReaderStream::new(file.try_clone().await?);
-        let client = wreq::Client::new();
+        let client = &self.client;
         let resp = client
             .post("https://content.dropboxapi.com/2/files/upload")
             .bearer_auth(&token)
@@ -112,7 +117,7 @@ impl StorageProvider for DropboxProvider {
 
         let dropbox_arg = serde_json::json!({ "path": Self::dropbox_path(path) });
 
-        let client = wreq::Client::new();
+        let client = &self.client;
         let response = client
             .post("https://content.dropboxapi.com/2/files/download")
             .bearer_auth(&token)
@@ -125,13 +130,15 @@ impl StorageProvider for DropboxProvider {
             return Err(format!("Dropbox download failed: {detail}").into());
         }
 
-        let data = response.bytes().await?;
-        Ok(Box::new(std::io::Cursor::new(data.to_vec())))
+        let stream = response
+            .bytes_stream()
+            .map(|chunk| chunk.map_err(std::io::Error::other));
+        Ok(Box::new(tokio_util::io::StreamReader::new(stream)))
     }
 
     async fn health_check(&self) -> Result<(), DynError> {
         let token = self.token_string().await?;
-        let client = wreq::Client::new();
+        let client = &self.client;
         let resp = client
             .post("https://api.dropboxapi.com/2/users/get_current_account")
             .bearer_auth(&token)

@@ -102,8 +102,6 @@ pub struct RunArgs {
 pub struct ServerArgs {
     #[arg(long, value_name = "ADDR", default_value = "[::1]:50051")]
     pub addr: String,
-    #[arg(long, value_name = "FILE")]
-    pub config: Option<PathBuf>,
 }
 
 #[derive(Subcommand, Clone)]
@@ -162,11 +160,6 @@ pub enum FilesScope {
         /// Inclusive end byte of the byte range to fetch.
         #[arg(long, value_name = "N")]
         range_end: Option<u64>,
-    },
-    Delete {
-        hash: String,
-        #[arg(long)]
-        yes: bool,
     },
 }
 

@@ -17,6 +17,10 @@ service IngestService {
   // are `DownloadFileChunk` carrying the reassembled payload in order.
   // Both chunked and non-chunked files are supported transparently.
   rpc DownloadFile(DownloadFileRequest) returns (stream DownloadFileChunk);
+  // Race-free progress stream for every job in a batch. The server
+  // subscribes to the progress channels *before* checking current state,
+  // so a fast job cannot slip between the check and the subscription.
+  rpc WatchBatch(GetBatchStatusRequest) returns (stream ProgressEventMsg);
 }
 
 message EnqueueRequest {
@@ -140,4 +144,18 @@ message DownloadFileHeader {
   // True if the file was stored as a chunked manifest; the stream
   // walks `chunk_manifest.chunks` in order to produce the bytes.
   bool is_chunked = 5;
+}
+
+// One progress event forwarded over gRPC. Mirrors the internal
+// `models::ProgressEvent` published on Redis pub/sub.
+message ProgressEventMsg {
+  string job_id = 1;
+  // "file_job" or "chunk_job".
+  string job_type = 2;
+  string stage = 3;
+  uint32 current = 4;
+  optional uint32 total = 5;
+  // "running", "done", "failed" or "retrying".
+  string status = 6;
+  string message = 7;
 }

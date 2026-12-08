@@ -97,7 +97,7 @@ pub struct ProviderCache {
 }
 
 impl ProviderCache {
-    pub fn new(auth_registry: AuthProviderRegistry) -> Self {
+    pub fn new(auth_registry: AuthProviderRegistry, http: Arc<wreq::Client>) -> Self {
         Self {
             local: Arc::new(LocalProvider),
             gdrive: Arc::new({
@@ -109,7 +109,7 @@ impl ProviderCache {
                         "gdrive-unconfigured",
                     ))
                 });
-                GDriveProvider::new(gdrive_root, token)
+                GDriveProvider::new(gdrive_root, token, http.clone())
             }),
             dropbox: Arc::new({
                 let token = auth_registry.get("dropbox").unwrap_or_else(|| {
@@ -118,7 +118,7 @@ impl ProviderCache {
                         "dropbox-unconfigured",
                     ))
                 });
-                DropboxProvider::new(token)
+                DropboxProvider::new(token, http)
             }),
             s3: Arc::new({
                 let bucket = std::env::var("AWS_BUCKET").unwrap_or_else(|_| "default".into());
@@ -226,7 +226,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_provider_cache_get_local() {
-        let cache = ProviderCache::new(AuthProviderRegistry::new());
+        let http = Arc::new(wreq::Client::new());
+        let cache = ProviderCache::new(AuthProviderRegistry::new(), http);
         let local = cache.get(&Provider::Local);
         // verify it returns a valid provider (health_check passes)
         assert!(local.health_check().await.is_ok());

@@ -44,7 +44,7 @@ pub struct JobContext {
     pub job: JobEnvelope,
     pub progress: Option<ProgressReporter>,
     pub http_client: Arc<wreq::Client>,
-    pub auth_token: Option<String>,
+    pub source_auth: crate::domain::ResolvedSourceAuth,
     pub heartbeat: Arc<HeartbeatSupervisor>,
 }
 
@@ -55,7 +55,7 @@ impl JobContext {
         redis: Arc<RedisService>,
         config: Arc<AppConfig>,
         http_client: Arc<wreq::Client>,
-        auth_token: Option<String>,
+        source_auth: crate::domain::ResolvedSourceAuth,
         provider_cache: &ProviderCache,
         heartbeat: Arc<HeartbeatSupervisor>,
     ) -> Self {
@@ -76,7 +76,7 @@ impl JobContext {
             job: JobEnvelope::File(job),
             progress,
             http_client,
-            auth_token,
+            source_auth,
             heartbeat,
         }
     }
@@ -98,7 +98,7 @@ impl JobContext {
             job: JobEnvelope::Chunk(job),
             progress: None,
             http_client,
-            auth_token: None,
+            source_auth: crate::domain::ResolvedSourceAuth::None,
             heartbeat,
         }
     }
@@ -132,12 +132,9 @@ pub(crate) fn expand_path(path: &str, filename: &str) -> PathBuf {
     PathBuf::from(expanded_path).join(filename)
 }
 
-/// Returns `true` if the given `JobStatus` represents a terminal outcome.
+/// Returns `true` if the given `JobState` represents a terminal outcome.
 pub fn is_terminal_status(status: &JobStatus) -> bool {
-    matches!(
-        status,
-        JobStatus::Completed { .. } | JobStatus::Failed { .. } | JobStatus::Cancelled
-    )
+    status.is_terminal()
 }
 
 #[cfg(test)]

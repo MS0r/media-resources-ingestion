@@ -63,26 +63,21 @@ impl Worker {
             .recover_orphaned_jobs(config.shard_count)
             .await
         {
-            Ok(n) => {
-                if n > 0 {
-                    tracing::warn!(count = n, "Recovered orphaned jobs at worker startup");
+            Ok(recovered) => {
+                if !recovered.is_empty() {
+                    tracing::warn!(
+                        count = recovered.len(),
+                        "Recovered orphaned jobs at worker startup"
+                    );
+                    for (kind, job_id) in recovered {
+                        let is_chunk = matches!(kind, crate::handlers::jobs::JobKind::Chunk);
+                        if let Err(e) = self.services.db.mark_job_pending(&job_id, is_chunk).await {
+                            tracing::warn!(job_id = %job_id, error = %e, "Failed to mirror recovery into Mongo");
+                        }
+                    }
                 }
             }
             Err(e) => tracing::warn!(error = %e, "Failed to recover orphaned jobs"),
-        }
-
-        match self
-            .services
-            .redis
-            .cleanup_orphaned_chunks(&self.services.db)
-            .await
-        {
-            Ok(n) => {
-                if n > 0 {
-                    tracing::warn!(count = n, "Cleaned up orphaned chunk tracking keys");
-                }
-            }
-            Err(e) => tracing::warn!(error = %e, "Failed to clean up orphaned chunk keys"),
         }
 
         // Create temp dir

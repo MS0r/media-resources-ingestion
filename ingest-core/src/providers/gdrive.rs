@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use futures_util::StreamExt;
 use std::{
     collections::HashMap,
     path::{Component, Path},
@@ -16,14 +17,20 @@ pub struct GDriveProvider {
     parent_folder_id: String,
     token_provider: Arc<dyn TokenProvider>,
     folder_cache: Mutex<HashMap<String, String>>,
+    client: Arc<wreq::Client>,
 }
 
 impl GDriveProvider {
-    pub fn new(parent_folder_id: String, token_provider: Arc<dyn TokenProvider>) -> Self {
+    pub fn new(
+        parent_folder_id: String,
+        token_provider: Arc<dyn TokenProvider>,
+        client: Arc<wreq::Client>,
+    ) -> Self {
         Self {
             parent_folder_id,
             token_provider,
             folder_cache: Mutex::new(HashMap::new()),
+            client,
         }
     }
 
@@ -81,7 +88,7 @@ impl GDriveProvider {
                     urlencoding(&q)
                 );
 
-                let client = wreq::Client::new();
+                let client = &self.client;
                 let resp = client.get(&url).bearer_auth(token).send().await?;
 
                 let folder_id = if resp.status().is_success() {
@@ -187,11 +194,12 @@ impl StorageProvider for GDriveProvider {
             .await?;
 
         // Start resumable upload session
-        let upload_url = start_drive_session(&token, file_size, file_name, &parent_id).await?;
+        let upload_url =
+            start_drive_session(&self.client, &token, file_size, file_name, &parent_id).await?;
 
         // Stream file and upload
         let stream = ReaderStream::new(file.try_clone().await?);
-        let client = wreq::Client::new();
+        let client = &self.client;
         let resp = client
             .put(&upload_url)
             .header("Content-Length", file_size.to_string())
@@ -218,20 +226,22 @@ impl StorageProvider for GDriveProvider {
             urlencoding(file_id)
         );
 
-        let client = wreq::Client::new();
+        let client = &self.client;
         let response = client.get(&url).bearer_auth(&token).send().await?;
 
         if !response.status().is_success() {
             return Err(format!("GDrive download failed: HTTP {}", response.status()).into());
         }
 
-        let data = response.bytes().await?;
-        Ok(Box::new(std::io::Cursor::new(data.to_vec())))
+        let stream = response
+            .bytes_stream()
+            .map(|chunk| chunk.map_err(std::io::Error::other));
+        Ok(Box::new(tokio_util::io::StreamReader::new(stream)))
     }
 
     async fn health_check(&self) -> Result<(), DynError> {
         let token = self.token_string().await?;
-        let client = wreq::Client::new();
+        let client = &self.client;
         let resp = client
             .get("https://www.googleapis.com/drive/v3/files?pageSize=1")
             .bearer_auth(&token)
@@ -247,13 +257,12 @@ impl StorageProvider for GDriveProvider {
 }
 
 async fn start_drive_session(
+    client: &wreq::Client,
     token: &str,
     file_size: u64,
     file_name: &str,
     parent_folder_id: &str,
 ) -> Result<String, DynError> {
-    let client = wreq::Client::new();
-
     let mut metadata = serde_json::json!({ "name": file_name });
     if !parent_folder_id.is_empty() && parent_folder_id != "root" {
         metadata["parents"] = serde_json::json!([parent_folder_id]);

@@ -20,8 +20,9 @@ pub mod worker;
 // ingest-server) rely on. Keep stable.
 pub use bootstrap::enqueue;
 pub use config::{RunConfig, TomlRawConfig};
-pub use domain::{JobStatus, JobStatusFilter, SourceAuth};
-pub use error::ToolError;
+pub use domain::{ChunkRef, Manifest, Metadata};
+pub use domain::{JobState, JobStatus, JobStatusFilter, ResolvedSourceAuth, SourceAuth};
+pub use error::{CoreError, ToolError};
 pub use job::{JobEffect, JobOutcome};
 pub use models::{AppConfig, OutputFormat};
 pub use services::mongo::MongoService;

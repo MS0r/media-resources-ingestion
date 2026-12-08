@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::pin::Pin;
@@ -9,7 +10,7 @@ use futures_util::StreamExt;
 use crate::{
     AppConfig, ToolError, bootstrap,
     config::toml::load_toml,
-    domain::JobStatusFilter,
+    domain::{JobState, JobStatusFilter},
     handlers::assemble::{self, Frame},
     models::{self, ProgressEvent, ProgressJobType, ProgressStatus},
     services::{Services, redis::RedisService},
@@ -103,6 +104,8 @@ fn load_yaml_from_str(yaml_content: &str) -> Result<models::IngestionConfig, Too
 impl IngestService for IngestServer {
     type DownloadFileStream =
         Pin<Box<dyn futures_util::Stream<Item = Result<DownloadFileChunk, Status>> + Send>>;
+    type WatchBatchStream =
+        Pin<Box<dyn futures_util::Stream<Item = Result<ProgressEventMsg, Status>> + Send>>;
 
     async fn enqueue(
         &self,
@@ -117,7 +120,13 @@ impl IngestService for IngestServer {
         )?;
 
         let job_count = resources.len() as i32;
-        let batch_id = bootstrap::enqueue(&config, &resources).await?;
+        let batch_id = bootstrap::enqueue_with_services(
+            &config,
+            &resources,
+            &self.services.redis,
+            &self.services.db,
+        )
+        .await?;
 
         Ok(Response::new(EnqueueResponse {
             batch_id,
@@ -138,9 +147,18 @@ impl IngestService for IngestServer {
             .map_err(internal_err)?
             .ok_or_else(|| Status::not_found(format!("batch {batch_id} not found")))?;
 
+        // Derive from child jobs — the batch row itself is never advanced by
+        // workers, so reading its stored status would report `pending` forever.
+        let status = self
+            .services
+            .db
+            .derive_batch_status(&batch)
+            .await
+            .map_err(internal_err)?;
+
         Ok(Response::new(BatchStatus {
             batch_id: batch._id,
-            status: batch.status.as_str().to_string(),
+            status: status.as_str().to_string(),
             created_at: batch.created_at.to_rfc3339(),
             total_jobs: batch.job_ids.len() as i32,
             job_ids: batch.job_ids,
@@ -290,16 +308,27 @@ impl IngestService for IngestServer {
             .map_err(internal_err)?;
 
         if retried {
-            let _ = self
-                .services
-                .redis
-                .retry_job(
-                    &job_id,
-                    crate::handlers::jobs::JobKind::File,
-                    self.toml_config.scheduler.shard_count,
-                    None,
-                )
-                .await;
+            // Reset the Redis queue/state entry rather than calling
+            // `retry_job` — the Redis retry counter for an exhausted job is
+            // still >= max_retries, which would immediately re-fail it.
+            match self.services.db.get_file_job(&job_id).await {
+                Ok(Some(job)) => {
+                    if let Err(e) = self
+                        .services
+                        .redis
+                        .enqueue_file_job(&job, self.toml_config.scheduler.shard_count)
+                        .await
+                    {
+                        tracing::warn!(job_id = %job_id, error = %e, "Failed to re-enqueue manually retried job");
+                    }
+                }
+                Ok(None) => {
+                    tracing::warn!(job_id = %job_id, "Retried job disappeared from Mongo");
+                }
+                Err(e) => {
+                    tracing::warn!(job_id = %job_id, error = %e, "Failed to load job for manual retry");
+                }
+            }
             let event = ProgressEvent {
                 job_id: job_id.clone(),
                 job_type: ProgressJobType::FileJob,
@@ -320,6 +349,96 @@ impl IngestService for IngestServer {
                 format!("job {job_id} not found or not in failed state")
             },
         }))
+    }
+
+    /// Stream progress for every job in a batch. Subscribes before checking
+    /// current state, so a job that finishes during the call cannot be missed.
+    async fn watch_batch(
+        &self,
+        request: Request<GetBatchStatusRequest>,
+    ) -> Result<Response<Self::WatchBatchStream>, Status> {
+        let batch_id = request.into_inner().batch_id;
+        let batch = self
+            .services
+            .db
+            .get_batch(&batch_id)
+            .await
+            .map_err(internal_err)?
+            .ok_or_else(|| Status::not_found(format!("batch {batch_id} not found")))?;
+        let job_ids = batch.job_ids;
+
+        // Subscribe first — this is the race-free half of subscribe-then-check.
+        let mut pubsub = self
+            .services
+            .redis
+            .subscribe_progress(&job_ids)
+            .await
+            .map_err(internal_err)?;
+
+        let db = self.services.db.clone();
+        let job_ids_for_stream = job_ids.clone();
+
+        let output = async_stream::stream! {
+            let mut remaining: HashSet<String> = job_ids_for_stream.iter().cloned().collect();
+
+            // Then check durable state for jobs that already finished.
+            for job_id in &job_ids_for_stream {
+                if let Ok(Some(job)) = db.get_file_job(job_id).await {
+                    if let Some(msg) = terminal_event_for(job_id, job.status) {
+                        remaining.remove(job_id);
+                        yield Ok(msg);
+                    }
+                }
+            }
+            if remaining.is_empty() {
+                return;
+            }
+
+            let mut messages = pubsub.on_message();
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(2));
+            loop {
+                tokio::select! {
+                    maybe = messages.next() => {
+                        match maybe {
+                            Some(message) => {
+                                let payload: String = message.get_payload().unwrap_or_default();
+                                let Ok(event) = serde_json::from_str::<ProgressEvent>(&payload) else {
+                                    continue;
+                                };
+                                let id = event.job_id.clone();
+                                let terminal = matches!(
+                                    event.status,
+                                    ProgressStatus::Done | ProgressStatus::Failed
+                                );
+                                yield Ok(progress_event_to_proto(event));
+                                if terminal {
+                                    remaining.remove(&id);
+                                    if remaining.is_empty() {
+                                        break;
+                                    }
+                                }
+                            }
+                            None => break,
+                        }
+                    }
+                    _ = ticker.tick() => {
+                        for job_id in remaining.clone() {
+                            if let Ok(Some(job)) = db.get_file_job(&job_id).await {
+                                if let Some(msg) = terminal_event_for(&job_id, job.status) {
+                                    remaining.remove(&job_id);
+                                    yield Ok(msg);
+                                }
+                            }
+                        }
+                        if remaining.is_empty() {
+                            break;
+                        }
+                    }
+                }
+            }
+        };
+
+        Ok(Response::new(Box::pin(output)))
     }
 
     async fn list_files(
@@ -472,8 +591,6 @@ impl From<ToolError> for Status {
         match e {
             ToolError::RedisError(_)
             | ToolError::MongoError(_)
-            | ToolError::MongoPoolError(_)
-            | ToolError::MongoConnectionError(_)
             | ToolError::BsonError(_)
             | ToolError::IoError(_)
             | ToolError::JsonError(_)
@@ -493,11 +610,55 @@ impl From<ToolError> for Status {
                 Status::unauthenticated(e.to_string())
             }
 
+            ToolError::GrpcStatus(status) => status,
+
             ToolError::SemaphoreError(_) => Status::unavailable(e.to_string()),
 
             ToolError::Interrupted => Status::cancelled("operation interrupted"),
         }
     }
+}
+
+/// Convert an internal progress event into its gRPC representation.
+fn progress_event_to_proto(event: ProgressEvent) -> ProgressEventMsg {
+    let job_type = match event.job_type {
+        ProgressJobType::FileJob => "file_job",
+        ProgressJobType::ChunkJob => "chunk_job",
+    };
+    let status = match event.status {
+        ProgressStatus::Running => "running",
+        ProgressStatus::Done => "done",
+        ProgressStatus::Failed => "failed",
+        ProgressStatus::Retrying => "retrying",
+    };
+    ProgressEventMsg {
+        job_id: event.job_id,
+        job_type: job_type.to_string(),
+        stage: event.stage,
+        current: event.current,
+        total: event.total,
+        status: status.to_string(),
+        message: event.message.unwrap_or_default(),
+    }
+}
+
+/// Produce the terminal event for a job whose durable state is already final.
+fn terminal_event_for(job_id: &str, state: JobState) -> Option<ProgressEventMsg> {
+    let (status, stage, message) = match state {
+        JobState::Completed => ("done", "done", "Completed".to_string()),
+        JobState::Failed => ("failed", "failed", "Job failed".to_string()),
+        JobState::Cancelled => ("failed", "cancelled", "Job was cancelled".to_string()),
+        _ => return None,
+    };
+    Some(ProgressEventMsg {
+        job_id: job_id.to_string(),
+        job_type: "file_job".to_string(),
+        stage: stage.to_string(),
+        current: 1,
+        total: Some(1),
+        status: status.to_string(),
+        message,
+    })
 }
 
 /// Start the gRPC server with an auto-started worker in background.
@@ -526,27 +687,35 @@ pub async fn serve(addr: SocketAddr, toml_path: &Path) -> Result<(), ToolError> 
 
     let worker_id = crate::services::redis::derive_worker_id();
     let worker = Worker::new(services.clone(), shutdown.clone(), worker_id);
-    let _worker_handle = worker.spawn();
+    let worker_handle = worker.spawn();
 
     let ingest_server = IngestServer::new(services.clone(), toml_config);
 
-    let (signal_tx, signal_rx) = tokio::sync::oneshot::channel::<()>();
+    let mut shutdown_rx = shutdown.subscribe();
 
-    // Spawn a task that resolves when shutdown is requested (for tonic's serve_with_shutdown)
-    let shutdown_flag = shutdown.flag();
-    tokio::spawn(async move {
-        while !shutdown_flag.load(std::sync::atomic::Ordering::Relaxed) {
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
-        let _ = signal_tx.send(());
-    });
-
-    Server::builder()
+    let result = Server::builder()
         .add_service(IngestServiceServer::new(ingest_server))
-        .serve_with_shutdown(addr, async {
-            signal_rx.await.ok();
+        .serve_with_shutdown(addr, async move {
+            // Wait until the watch channel flips to `true`. If the sender is
+            // dropped, treat that as shutdown too.
+            let _ = shutdown_rx.wait_for(|requested| *requested).await;
         })
-        .await?;
+        .await;
+
+    // Let the worker finish its in-flight tasks (bounded by
+    // `shutdown_grace_secs`) before clearing leases. Clearing them earlier
+    // would let a second worker steal jobs that are still running here.
+    match worker_handle.await {
+        Ok(Ok(())) => tracing::info!("Worker drained cleanly"),
+        Ok(Err(e)) => tracing::warn!(error = %e, "Worker exited with error during shutdown"),
+        Err(e) => tracing::warn!(error = %e, "Worker task did not finish cleanly"),
+    }
+
+    if let Err(e) = services.redis.delete_all_running().await {
+        tracing::warn!(error = %e, "Failed to clear running leases after drain");
+    }
+
+    result?;
 
     Ok(())
 }

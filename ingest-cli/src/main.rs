@@ -74,6 +74,7 @@ async fn main() -> Result<(), ToolError> {
     setup_logging(&global);
 
     if is_pipe() {
+        commands::set_json_mode(true);
         eprintln!(
             "{}",
             "Detected piped output, auto-switching to JSON mode".yellow()
@@ -81,6 +82,7 @@ async fn main() -> Result<(), ToolError> {
     }
 
     let server_addr = global.server.clone();
+    let config_path = global.config.clone();
 
     let result = tokio::select! {
         result = async {
@@ -89,15 +91,19 @@ async fn main() -> Result<(), ToolError> {
                     commands::handle_run(args, &server_addr).await
                 }
                 Commands::Server(args) => {
-                    commands::handle_server(args).await
+                    commands::handle_server(args, &config_path).await
                 }
                 Commands::Status { scope } => commands::handle_status(scope, &server_addr).await,
                 Commands::Cancel { scope } => commands::handle_cancel(scope, &server_addr).await,
                 Commands::Retry { scope } => commands::handle_retry(scope, &server_addr).await,
                 Commands::Files { scope } => commands::handle_files(scope, &server_addr).await,
                 Commands::Auth { provider } => match provider {
-                    AuthProvider::Dropbox => auth_commands::handle_auth_dropbox().await,
-                    AuthProvider::Gdrive => auth_commands::handle_auth_gdrive().await,
+                    AuthProvider::Dropbox => auth_commands::handle_auth_dropbox()
+                        .await
+                        .map_err(|e| ToolError::Message(e.to_string())),
+                    AuthProvider::Gdrive => auth_commands::handle_auth_gdrive()
+                        .await
+                        .map_err(|e| ToolError::Message(e.to_string())),
                 },
             }
         } => result,
@@ -120,7 +126,7 @@ async fn main() -> Result<(), ToolError> {
                 );
             }
 
-            std::process::exit(1);
+            std::process::exit(e.exit_code());
         }
     }
 }

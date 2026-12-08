@@ -1,18 +1,19 @@
 use crate::{
-    domain::JobStatus,
+    domain::JobState,
     error::ToolError,
     handlers::jobs::JobKind,
     job::{Batch, ChunkJob, FileJob},
     models::{ChunkRef, ProgressEvent, ProgressJobType, ProgressStatus},
-    services::mongo::MongoService,
 };
 use crc32fast::Hasher;
 use futures_util::StreamExt;
 use redis::{AsyncCommands, Client, aio::MultiplexedConnection};
-use std::{str::FromStr, time::Duration};
+use std::{str::FromStr, sync::Arc, time::Duration};
+use tokio::sync::OnceCell;
 
 const MAX_REDIS_RETRIES: usize = 3;
 const REDIS_BACKOFF_BASE_MS: u64 = 100;
+const CHUNK_TRACKER_TTL_SECS: i64 = 7 * 24 * 3600;
 
 /// Retry a Redis operation with exponential backoff.
 /// Used to absorb transient connection drops / network blips.
@@ -60,6 +61,19 @@ pub fn shard_key(shard: u32) -> String {
     format!("jobs:pending:{{{shard}}}")
 }
 
+const DELAYED_KEY: &str = "jobs:delayed";
+
+/// Encode `(retry_at_secs, shard)` into a single sorted-set score.
+/// Seconds * 1000 keeps the shard in the sub-second fraction.
+fn delayed_score(retry_at_secs: i64, shard: u32) -> f64 {
+    (retry_at_secs * 1000 + shard as i64) as f64
+}
+
+fn decode_delayed_score(score: f64) -> (i64, u32) {
+    let raw = score as i64;
+    (raw / 1000, (raw % 1000) as u32)
+}
+
 pub fn derive_worker_id() -> u32 {
     if let Ok(s) = std::env::var("INGEST_WORKER_ID") {
         if let Ok(n) = s.parse::<u32>() {
@@ -77,6 +91,10 @@ pub fn derive_worker_id() -> u32 {
 #[derive(Clone)]
 pub struct RedisService {
     client: Client,
+    /// One multiplexed connection shared by every operation. Multiplexed
+    /// connections are lock-free and clone cheaply, so we no longer open a
+    /// fresh TCP handshake per command.
+    conn: Arc<OnceCell<MultiplexedConnection>>,
     running_job_ttl_secs: u64,
     max_retries: u8,
     backoff_secs: Vec<u64>,
@@ -92,6 +110,7 @@ impl RedisService {
         let client = Client::open(redis_uri)?;
         Ok(Self {
             client,
+            conn: Arc::new(OnceCell::new()),
             running_job_ttl_secs,
             max_retries,
             backoff_secs,
@@ -99,61 +118,62 @@ impl RedisService {
     }
 
     async fn get_connection(&self) -> Result<MultiplexedConnection, redis::RedisError> {
+        if let Some(conn) = self.conn.get() {
+            return Ok(conn.clone());
+        }
         // redis-rs defaults `response_timeout` to 500 ms, but `dequeue_job`
         // issues a BZPOPMAX that blocks up to 2 s server-side — without a
         // longer client timeout, every idle dequeue fails with
         // `RedisError(timed out)` instead of returning `Ok(None)`.
         let config =
             redis::AsyncConnectionConfig::new().set_response_timeout(Some(Duration::from_secs(3)));
-        with_retry("get_connection", || {
+        let conn = with_retry("get_connection", || {
             self.client
                 .get_multiplexed_async_connection_with_config(&config)
         })
-        .await
+        .await?;
+        let _ = self.conn.set(conn);
+        Ok(self
+            .conn
+            .get()
+            .expect("connection was just initialised")
+            .clone())
     }
 
-    /// Flush the entire Redis database. **Test-only helper** — do not call in
-    /// production code.
+    /// Flush the entire Redis database. **Test-only helper**.
     pub async fn flush_db(&self) -> Result<(), ToolError> {
         let mut conn = self.get_connection().await?;
         let _: String = redis::cmd("FLUSHDB").query_async(&mut conn).await?;
         Ok(())
     }
 
-    /// Enqueues a batch record into `batches:state:<id>` as a serialised JSON
-    /// hash field. The batch has no position in the priority queue — it is
-    /// metadata that lets `ingest status batch <id>` reconstruct the picture.
+    /// Enqueues a batch record into `batches:state:<id>`.
     pub async fn enqueue_batch(&self, batch: &Batch) -> Result<(), ToolError> {
         let mut conn = self.get_connection().await?;
-
         let key = format!("batches:state:{}", batch._id);
         let _: () = conn.hset(&key, "status", "pending").await?;
-
         tracing::debug!(batch_id = %batch._id, "Batch state written to Redis");
         Ok(())
     }
 
     /// Pushes a file-level job onto `jobs:pending` (sorted set, score =
-    /// priority). The member is encoded as `"file:<job_id>"` so that
-    /// `dequeue_job` can recover the kind without an extra lookup.
-    /// Shard is computed from `job._id`.
+    /// priority). Member is encoded as `"file:<job_id>"`.
     pub async fn enqueue_file_job(&self, job: &FileJob, shard_count: u32) -> Result<(), ToolError> {
         let mut conn = self.get_connection().await?;
-
-        // Persist full struct — worker needs everything to execute without Mongo
         let state_key = format!("jobs:state:{}", job._id);
-        let _: () = conn.hset(&state_key, "kind", "file").await?;
-        let _: () = conn.hset(&state_key, "status", "pending").await?;
-        let _: () = conn
-            .hset(&state_key, "retry_count", job.retry_count)
-            .await?;
-
-        // Add to priority queue — sharded by job_id
         let shard = compute_shard(&job._id, shard_count);
         let member = format!("file:{}", job._id);
-        let _: () = conn
-            .zadd(shard_key(shard), &member, job.priority as f64)
-            .await?;
+
+        let mut pipe = redis::pipe();
+        pipe.atomic();
+        pipe.hset(&state_key, "kind", "file").ignore();
+        pipe.hset(&state_key, "status", JobState::Pending.as_str())
+            .ignore();
+        pipe.hset(&state_key, "retry_count", job.retry_count)
+            .ignore();
+        pipe.zadd(shard_key(shard), &member, job.priority as f64)
+            .ignore();
+        let _: () = pipe.query_async(&mut conn).await?;
 
         tracing::debug!(job_id = %job._id, priority = job.priority, shard, "File job enqueued");
         Ok(())
@@ -167,31 +187,29 @@ impl RedisService {
         shard_count: u32,
     ) -> Result<(), ToolError> {
         let mut conn = self.get_connection().await?;
-
         let state_key = format!("jobs:state:{}", job._id);
-        let _: () = conn.hset(&state_key, "kind", "chunk").await?;
-        let _: () = conn.hset(&state_key, "status", "pending").await?;
-        let _: () = conn
-            .hset(&state_key, "retry_count", job.retry_count)
-            .await?;
-        let _: () = conn
-            .hset(&state_key, "parent_job_id", &job.parent_job_id)
-            .await?;
-
-        // Shard by parent_job_id so all chunks from the same file land on one shard
         let shard = compute_shard(&job.parent_job_id, shard_count);
         let member = format!("chunk:{}", job._id);
-        let _: () = conn
-            .zadd(shard_key(shard), &member, job.priority as f64)
-            .await?;
+
+        let mut pipe = redis::pipe();
+        pipe.atomic();
+        pipe.hset(&state_key, "kind", "chunk").ignore();
+        pipe.hset(&state_key, "status", JobState::Pending.as_str())
+            .ignore();
+        pipe.hset(&state_key, "retry_count", job.retry_count)
+            .ignore();
+        pipe.hset(&state_key, "parent_job_id", &job.parent_job_id)
+            .ignore();
+        pipe.zadd(shard_key(shard), &member, job.priority as f64)
+            .ignore();
+        let _: () = pipe.query_async(&mut conn).await?;
 
         tracing::debug!(job_id = %job._id, priority = job.priority, "Chunk job enqueued");
         Ok(())
     }
 
     /// Fetch the full job state from Redis by ID.
-    /// Returns the deserialized kind + payload so ContextFactory can build the context.
-    pub async fn get_job(&self, job_id: &str) -> Result<(JobKind, JobStatus, u8), ToolError> {
+    pub async fn get_job(&self, job_id: &str) -> Result<(JobKind, JobState, u8), ToolError> {
         let mut conn = self.get_connection().await?;
         let state_key = format!("jobs:state:{job_id}");
 
@@ -210,20 +228,13 @@ impl RedisService {
         };
 
         let job_status =
-            JobStatus::from_str(&status).map_err(|e| format!("{e} for job {job_id}"))?;
+            JobState::from_str(&status).map_err(|e| format!("{e} for job {job_id}"))?;
 
         Ok((job_kind, job_status, retry_count))
     }
 
     /// Dequeues the highest-priority job from across all sharded
     /// `jobs:pending:{N}` sets (variadic BZPOPMAX over every shard).
-    ///
-    /// The job ID is stored in the sorted set with a prefix that encodes its
-    /// kind: `"file:<uuid>"` or `"chunk:<uuid>"`. This avoids a second Redis
-    /// round-trip to resolve the kind and keeps the dequeue path atomic.
-    ///
-    /// Returns `None` on timeout (2 s) or any transient error — the scheduler
-    /// loop will simply spin and try again.
     pub async fn dequeue_job(
         &self,
         worker_id: u32,
@@ -233,7 +244,6 @@ impl RedisService {
 
         let keys: Vec<String> = (0..shard_count).map(shard_key).collect();
 
-        // BZPOPMAX blocks up to 2 s; returns (key, member, score) or nil.
         let result: Option<(String, String, f64)> = redis::cmd("BZPOPMAX")
             .arg(&keys)
             .arg(2.0)
@@ -244,39 +254,57 @@ impl RedisService {
             return Ok(None);
         };
 
-        // Decode the "kind:uuid" member into its parts.
         let (kind, job_id) = parse_job_member(&raw_id)
             .ok_or_else(|| format!("Invalid job member format: '{raw_id}'"))?;
 
-        // Mark the job as Running in its state hash.
         let state_key = format!("jobs:state:{job_id}");
-        let _: () = conn.hset(&state_key, "status", "running").await?;
-
-        // Record it in a TTL-bearing key so the scheduler can track live workers
-        // and stale entries auto-cleanup on worker crash.
         let running_key = format!("jobs:running:{job_id}");
-        let _: () = conn.set(&running_key, format!("worker{worker_id}")).await?;
-        let _: () = conn
-            .expire(&running_key, self.running_job_ttl_secs as i64)
-            .await?;
+
+        let mut pipe = redis::pipe();
+        pipe.atomic();
+        pipe.hset(&state_key, "status", JobState::Running.as_str())
+            .ignore();
+        pipe.cmd("SETEX")
+            .arg(&running_key)
+            .arg(self.running_job_ttl_secs as i64)
+            .arg(format!("worker{worker_id}"))
+            .ignore();
+        let _: () = pipe.query_async(&mut conn).await?;
 
         Ok(Some((kind, job_id)))
     }
 
-    /// Marks a job as completed: removes it from `jobs:running`, updates its
-    /// state hash, and cleans up the progress pub/sub channel.
-    pub async fn complete_job(&self, job_id: &str) -> Result<(), ToolError> {
+    /// Set a job's status hash without touching its lease.
+    pub async fn set_job_status(&self, job_id: &str, status: JobState) -> Result<(), ToolError> {
         let mut conn = self.get_connection().await?;
-        let state_key = format!("jobs:state:{}", job_id);
-        let _: () = conn.hset(&state_key, "status", "completed").await?;
+        let state_key = format!("jobs:state:{job_id}");
+        let _: () = conn.hset(&state_key, "status", status.as_str()).await?;
+        Ok(())
+    }
+
+    /// Release the running lease (used when a parent hands off to chunks).
+    pub async fn release_lease(&self, job_id: &str) -> Result<(), ToolError> {
+        let mut conn = self.get_connection().await?;
         let running_key = format!("jobs:running:{job_id}");
         let _: () = conn.del(&running_key).await?;
         Ok(())
     }
 
-    /// Read the `parent_job_id` from a chunk's state hash. Used by the
-    /// scheduler to re-enqueue a chunk after a context-build miss without
-    /// needing the caller to retain the parent_job_id.
+    /// Marks a job as completed and clears its lease.
+    pub async fn complete_job(&self, job_id: &str) -> Result<(), ToolError> {
+        let mut conn = self.get_connection().await?;
+        let state_key = format!("jobs:state:{job_id}");
+        let running_key = format!("jobs:running:{job_id}");
+        let mut pipe = redis::pipe();
+        pipe.atomic();
+        pipe.hset(&state_key, "status", JobState::Completed.as_str())
+            .ignore();
+        pipe.del(&running_key).ignore();
+        let _: () = pipe.query_async(&mut conn).await?;
+        Ok(())
+    }
+
+    /// Read the `parent_job_id` from a chunk's state hash.
     pub async fn get_parent_for_chunk(&self, job_id: &str) -> Result<String, ToolError> {
         let mut conn = self.get_connection().await?;
         let state_key = format!("jobs:state:{job_id}");
@@ -288,13 +316,10 @@ impl RedisService {
         Ok(parent_id)
     }
 
-    /// Re-enqueue a chunk job back to `jobs:pending:{shard}` after a
-    /// transient context-build failure (e.g. Mongo write lag).
-    ///
-    /// Clears the `jobs:running` lease, resets the state hash to
-    /// `pending`, and pushes the member back to the shard's sorted set.
-    /// Does NOT increment `retry_count` — this is a visibility recovery,
-    /// not a retry of the job itself.
+    /// Re-enqueue a chunk after a transient context-build failure. This is
+    /// bounded: each requeue increments `context_retries`, and once the
+    /// configured max is reached the chunk is failed instead of looping
+    /// forever at priority 0.
     pub async fn requeue_chunk_for_retry(
         &self,
         job_id: &str,
@@ -303,36 +328,44 @@ impl RedisService {
     ) -> Result<(), ToolError> {
         let mut conn = self.get_connection().await?;
         let state_key = format!("jobs:state:{job_id}");
+
+        let attempts: u8 = conn.hincr(&state_key, "context_retries", 1u8).await?;
+        if attempts > self.max_retries {
+            let reason = format!(
+                "Chunk context not found after {} recovery attempts",
+                attempts
+            );
+            self.fail_job(job_id, &reason).await?;
+            return Err(reason.into());
+        }
+
         let running_key = format!("jobs:running:{job_id}");
-        // Clear the running lease so recover_orphaned_jobs won't pick it up
-        // and so dequeue_job won't see a stale lease.
-        let _: () = conn.del(&running_key).await?;
-        // Reset status to pending (the job is back in the queue).
-        let _: () = conn.hset(&state_key, "status", "pending").await?;
-        // Re-enqueue to the correct shard.
+        conn.del::<_, ()>(&running_key).await?;
+        let _: () = conn
+            .hset(&state_key, "status", JobState::Pending.as_str())
+            .await?;
+
         let shard = compute_shard(parent_id, shard_count);
         let member = format!("chunk:{job_id}");
         let _: () = conn.zadd(shard_key(shard), &member, 0_f64).await?;
         tracing::info!(
-            job_id = %job_id, shard,
+            job_id = %job_id, shard, attempts,
             "Chunk re-enqueued for context-build recovery"
         );
         Ok(())
     }
 
-    /// Re-enqueues a job for retry with configurable backoff.
-    /// For chunks, `parent_job_id` is needed to compute the correct shard.
+    /// Re-enqueues a job for retry into the **delayed** queue with the
+    /// configured exponential backoff. Returns the new retry count.
     pub async fn retry_job(
         &self,
         job_id: &str,
         kind: JobKind,
         shard_count: u32,
         parent_job_id: Option<&str>,
-    ) -> Result<(), ToolError> {
+    ) -> Result<(u8, chrono::DateTime<chrono::Utc>), ToolError> {
         let mut conn = self.get_connection().await?;
         let running_key = format!("jobs:running:{job_id}");
-        let _: () = conn.del(&running_key).await?;
-
         let state_key = format!("jobs:state:{}", job_id);
 
         let retry_count: u8 = redis::cmd("HGET")
@@ -342,13 +375,10 @@ impl RedisService {
             .await?;
 
         if retry_count >= self.max_retries {
+            let reason = format!("Exceeded maximum retry attempts ({})", self.max_retries);
             tracing::error!(job_id = %job_id, max_retries = self.max_retries, "Exceeded max retries, failing job");
-            return self
-                .fail_job(
-                    job_id,
-                    &format!("Exceeded maximum retry attempts ({})", self.max_retries),
-                )
-                .await;
+            self.fail_job(job_id, &reason).await?;
+            return Err(reason.into());
         }
 
         let member = match kind {
@@ -362,38 +392,48 @@ impl RedisService {
             .copied()
             .unwrap_or_else(|| *self.backoff_secs.last().unwrap_or(&120));
 
-        let _: () = conn.hset(&state_key, "status", "retrying").await?;
-        let _: () = conn
-            .hset(&state_key, "retry_count", retry_count + 1)
-            .await?;
-
-        // Store retry_after timestamp
+        let new_count = retry_count + 1;
         let retry_after = chrono::Utc::now()
             .checked_add_signed(chrono::Duration::seconds(backoff_secs as i64))
             .ok_or_else(|| ToolError::Message("Timestamp overflow in retry_after".into()))?;
-        let _: () = conn
-            .hset(&state_key, "retry_after", retry_after.to_rfc3339())
-            .await?;
 
-        // Use priority score 0 so it's picked up after backoff
         let shard = match kind {
             JobKind::File => compute_shard(job_id, shard_count),
             JobKind::Chunk => compute_shard(parent_job_id.unwrap_or(job_id), shard_count),
         };
-        let _: () = conn.zadd(shard_key(shard), &member, 0).await?;
 
-        tracing::debug!(job_id = %job_id, retry_count, backoff_secs, "Job re-enqueued for retry");
-        Ok(())
+        let mut pipe = redis::pipe();
+        pipe.atomic();
+        pipe.del(&running_key).ignore();
+        pipe.hset(&state_key, "status", JobState::Retrying.as_str())
+            .ignore();
+        pipe.hset(&state_key, "retry_count", new_count).ignore();
+        pipe.hset(&state_key, "retry_after", retry_after.to_rfc3339())
+            .ignore();
+        pipe.zadd(
+            DELAYED_KEY,
+            &member,
+            delayed_score(retry_after.timestamp(), shard),
+        )
+        .ignore();
+        let _: () = pipe.query_async(&mut conn).await?;
+
+        tracing::debug!(job_id = %job_id, retry_count = new_count, backoff_secs, "Job scheduled for delayed retry");
+        Ok((new_count, retry_after))
     }
 
     /// Permanently marks a job as failed after exhausting retries.
     pub async fn fail_job(&self, job_id: &str, error: &str) -> Result<(), ToolError> {
         let mut conn = self.get_connection().await?;
-        let state_key = format!("jobs:state:{}", job_id);
-        let _: () = conn.hset(&state_key, "status", "failed").await?;
-        let _: () = conn.hset(&state_key, "error", error).await?;
+        let state_key = format!("jobs:state:{job_id}");
         let running_key = format!("jobs:running:{job_id}");
-        let _: () = conn.del(&running_key).await?;
+        let mut pipe = redis::pipe();
+        pipe.atomic();
+        pipe.hset(&state_key, "status", JobState::Failed.as_str())
+            .ignore();
+        pipe.hset(&state_key, "error", error).ignore();
+        pipe.del(&running_key).ignore();
+        let _: () = pipe.query_async(&mut conn).await?;
         tracing::error!(job_id = %job_id, error = %error, "Job marked as failed");
         Ok(())
     }
@@ -411,8 +451,14 @@ impl RedisService {
 
     /// Scans for orphaned `jobs:running:*` keys (stale from a crashed worker)
     /// and re-enqueues them as pending so a healthy worker can pick them up.
-    /// Called once at worker startup.
-    pub async fn recover_orphaned_jobs(&self, shard_count: u32) -> Result<usize, ToolError> {
+    ///
+    /// `AwaitingChunks` parents are *not* re-enqueued: their chunks continue
+    /// independently, and rerunning the parent would spawn duplicate chunks.
+    /// The returned list lets the caller mirror the transition into Mongo.
+    pub async fn recover_orphaned_jobs(
+        &self,
+        shard_count: u32,
+    ) -> Result<Vec<(JobKind, String)>, ToolError> {
         let mut conn = self.get_connection().await?;
 
         let keys: Vec<String> = {
@@ -424,7 +470,7 @@ impl RedisService {
             res.into_iter().filter_map(|r| r.ok()).collect()
         };
 
-        let mut rec = 0usize;
+        let mut recovered = Vec::new();
         for key in keys {
             let job_id = key
                 .strip_prefix("jobs:running:")
@@ -433,11 +479,18 @@ impl RedisService {
 
             let state_key = format!("jobs:state:{job_id}");
 
-            let kind: Option<String> = conn.hget(&state_key, "kind").await?;
+            let (kind, status, parent_id): (Option<String>, Option<String>, Option<String>) =
+                redis::cmd("HMGET")
+                    .arg(&state_key)
+                    .arg("kind")
+                    .arg("status")
+                    .arg("parent_job_id")
+                    .query_async(&mut conn)
+                    .await?;
 
-            let member = match kind.as_deref() {
-                Some("file") => format!("file:{job_id}"),
-                Some("chunk") => format!("chunk:{job_id}"),
+            let job_kind = match kind.as_deref() {
+                Some("file") => JobKind::File,
+                Some("chunk") => JobKind::Chunk,
                 _ => {
                     tracing::warn!(job_id = %job_id, "Orphaned running key with unknown kind, deleting");
                     let _: () = conn.del(&key).await?;
@@ -445,24 +498,53 @@ impl RedisService {
                 }
             };
 
-            let shard = compute_shard(&job_id, shard_count);
-            let _: () = conn.hset(&state_key, "status", "pending").await?;
-            let _: () = conn.del(&key).await?;
-            let _: () = conn.zadd(shard_key(shard), &member, 0.0).await?;
-            rec += 1;
-            tracing::info!(job_id = %job_id, kind = ?kind, shard, "Recovered orphaned job");
+            // A parent waiting on chunks must not be re-run from scratch.
+            if status.as_deref() == Some(JobState::AwaitingChunks.as_str()) {
+                tracing::info!(job_id = %job_id, "Orphaned parent is awaiting chunks, releasing lease only");
+                let _: () = conn.del(&key).await?;
+                continue;
+            }
+
+            let member = match job_kind {
+                JobKind::File => format!("file:{job_id}"),
+                JobKind::Chunk => format!("chunk:{job_id}"),
+            };
+
+            let shard = match job_kind {
+                JobKind::File => compute_shard(&job_id, shard_count),
+                // Chunks are routed by their parent for intra-file locality.
+                JobKind::Chunk => {
+                    compute_shard(parent_id.as_deref().unwrap_or(&job_id), shard_count)
+                }
+            };
+
+            redis::pipe()
+                .atomic()
+                .hset(&state_key, "status", JobState::Pending.as_str())
+                .ignore()
+                .del(&key)
+                .ignore()
+                .zadd(shard_key(shard), &member, 0.0)
+                .ignore()
+                .query_async::<()>(&mut conn)
+                .await?;
+
+            tracing::info!(job_id = %job_id, kind = ?job_kind, shard, "Recovered orphaned job");
+            recovered.push((job_kind, job_id.clone()));
         }
 
-        if rec > 0 {
-            tracing::warn!(count = rec, "Recovered orphaned jobs from crashed workers");
+        if !recovered.is_empty() {
+            tracing::warn!(
+                count = recovered.len(),
+                "Recovered orphaned jobs from crashed workers"
+            );
         }
 
-        Ok(rec)
+        Ok(recovered)
     }
 
-    /// Delete all `jobs:running:*` keys. Called at worker shutdown
-    /// so the next worker's `recover_orphaned_jobs` picks them up
-    /// immediately instead of waiting for the 3600s TTL.
+    /// Delete all `jobs:running:*` keys. Called **after** the graceful drain
+    /// phase completes so a second worker cannot steal still-running jobs.
     pub async fn delete_all_running(&self) -> Result<usize, ToolError> {
         let mut conn = self.get_connection().await?;
         let keys: Vec<String> = {
@@ -481,66 +563,60 @@ impl RedisService {
         Ok(n)
     }
 
-    /// Cancels all pending jobs in a batch by removing their IDs from the
-    /// Redis sorted set. Accepts the list of job IDs (from the Batch document
-    /// in Mongo). Tries all shards since we don't know which shard holds each job.
-    /// Cancels all pending jobs in a batch by removing their IDs from the
-    /// Redis sorted set. Accepts the list of job IDs (from the Batch document
-    /// in Mongo). Tries all shards since we don't know which shard holds each job.
-    /// Batches into a single pipeline round-trip.
+    /// Cancel all cancellable jobs in a batch. Cancels both pending and
+    /// delayed entries and records the terminal state in Redis.
     pub async fn cancel_batch_jobs(
         &self,
         job_ids: &[String],
         shard_count: u32,
     ) -> Result<usize, ToolError> {
-        let mut conn = self.get_connection().await?;
-        let mut pipe = redis::pipe();
+        let mut cancelled = 0usize;
         for job_id in job_ids {
-            for prefix in &["file", "chunk"] {
-                let member = format!("{}:{}", prefix, job_id);
-                for s in 0..shard_count {
-                    pipe.zrem(shard_key(s), &member).ignore();
-                }
+            if self.cancel_job(job_id, shard_count).await? {
+                cancelled += 1;
             }
         }
-        let results: Vec<i64> = pipe.query_async(&mut conn).await?;
-        let removed = results.iter().filter(|&&n| n > 0).count();
-        tracing::info!(count = removed, "Cancelled jobs from Redis pending queue");
-        Ok(removed)
+        tracing::info!(count = cancelled, "Cancelled jobs from Redis queues");
+        Ok(cancelled)
     }
 
-    /// Cancels a single pending job (handles both file and chunk prefixes).
-    /// Tries all shards since we don't know which shard holds the job.
-    /// Uses a pipeline for a single round-trip.
-    pub async fn cancel_job(&self, job_id: &str, shard_count: u32) -> Result<(), ToolError> {
+    /// Cancels a single pending/delayed job (handles both prefixes).
+    /// Returns `true` when a queue entry was actually removed.
+    pub async fn cancel_job(&self, job_id: &str, shard_count: u32) -> Result<bool, ToolError> {
         let mut conn = self.get_connection().await?;
-        let mut pipe = redis::pipe();
+        let mut removed = 0usize;
         for prefix in &["file", "chunk"] {
             let member = format!("{}:{}", prefix, job_id);
             for s in 0..shard_count {
-                pipe.zrem(shard_key(s), &member).ignore();
+                let n: i64 = conn.zrem(shard_key(s), &member).await?;
+                removed += n as usize;
             }
+            let n: i64 = conn.zrem(DELAYED_KEY, &member).await?;
+            removed += n as usize;
         }
-        let results: Vec<i64> = pipe.query_async(&mut conn).await?;
-        let removed: usize = results.iter().filter(|&&n| n > 0).count();
+
         if removed > 0 {
-            tracing::info!(job_id = %job_id, "Cancelled job from pending queue");
+            let state_key = format!("jobs:state:{job_id}");
+            let mut pipe = redis::pipe();
+            pipe.atomic();
+            pipe.hset(&state_key, "status", JobState::Cancelled.as_str())
+                .ignore();
+            pipe.del(format!("jobs:running:{job_id}")).ignore();
+            let _: () = pipe.query_async(&mut conn).await?;
+            tracing::info!(job_id = %job_id, "Cancelled job from pending/delayed queue");
         }
-        Ok(())
+        Ok(removed > 0)
     }
 
     /// Move all members of `jobs:delayed` whose retry time has elapsed
     /// into the appropriate `jobs:pending:{shard}` sorted set.
-    /// Called once per scheduler iteration before dequeue.
     pub async fn promote_due_delayed(&self, shard_count: u32) -> Result<usize, ToolError> {
         let mut conn = self.get_connection().await?;
         let now_ts = chrono::Utc::now().timestamp();
+        let max_score = delayed_score(now_ts, shard_count.saturating_sub(1));
 
-        // Upper bound: (now_ts + 1) * 1000 + shard_count covers all possible
-        // encoded scores for jobs that are due now or earlier.
-        let max_score = ((now_ts + 1) as f64) * 1000.0 + (shard_count as f64);
         let due: Vec<(String, f64)> = redis::cmd("ZRANGEBYSCORE")
-            .arg("jobs:delayed")
+            .arg(DELAYED_KEY)
             .arg("-inf")
             .arg(max_score)
             .arg("WITHSCORES")
@@ -552,92 +628,105 @@ impl RedisService {
         }
 
         let mut promoted = 0;
+        let mut pipe = redis::pipe();
+        pipe.atomic();
         for (member, score) in &due {
-            let retry_at_ts = (score / 1000.0).floor() as i64;
+            let (retry_at_ts, shard) = decode_delayed_score(*score);
             if retry_at_ts > now_ts {
                 continue;
             }
-
-            let shard = score.fract().round() as u32;
             let shard = shard.min(shard_count.saturating_sub(1));
-
-            let _: () = conn.zadd(shard_key(shard), member, 0_f64).await?;
-            let _: () = conn.zrem("jobs:delayed", member).await?;
+            pipe.zadd(shard_key(shard), member, 0_f64).ignore();
+            pipe.zrem(DELAYED_KEY, member).ignore();
             promoted += 1;
         }
-
         if promoted > 0 {
+            let _: () = pipe.query_async(&mut conn).await?;
             tracing::debug!(count = promoted, "Promoted delayed jobs to pending");
         }
         Ok(promoted)
     }
 
-    /// Create a counter for the counter pattern following the given parent_id
+    /// Create the progress counter for a parent job and initialise the
+    /// O(1) chunk tracker (`total`/`completed`/`failed`).
     pub async fn create_counter(&self, parent_id: &str) -> Result<(), ToolError> {
         let mut conn = self.get_connection().await?;
         let key = format!("jobs:counter:{parent_id}");
         let _: () = conn.set(&key, "0").await?;
-        let _: () = conn.expire(&key, (7 * 24 * 3600) as i64).await?;
+        let _: () = conn.expire(&key, CHUNK_TRACKER_TTL_SECS).await?;
         Ok(())
     }
 
-    /// Records a completed chunk hash in the crash-recovery set for its file.
-    pub async fn register_chunk(&self, parent_id: &str, chunk_id: &str) -> Result<(), ToolError> {
+    /// Initialise the per-parent chunk tracker. `completed + failed == total`
+    /// is the single terminal condition the scheduler checks in O(1).
+    pub async fn init_chunk_tracker(&self, parent_id: &str, total: u32) -> Result<(), ToolError> {
         let mut conn = self.get_connection().await?;
-        let key = format!("jobs:chunks:{parent_id}");
-        let _: () = conn.sadd(&key, chunk_id).await?;
-        let _: () = conn.expire(&key, (7 * 24 * 3600) as i64).await?;
+        let key = format!("jobs:chunk_tracker:{parent_id}");
+        redis::pipe()
+            .atomic()
+            .hset(&key, "total", total)
+            .ignore()
+            .hset(&key, "completed", 0)
+            .ignore()
+            .hset(&key, "failed", 0)
+            .ignore()
+            .expire(&key, CHUNK_TRACKER_TTL_SECS)
+            .ignore()
+            .query_async::<()>(&mut conn)
+            .await?;
         Ok(())
     }
 
-    /// Returns the set of already-completed chunk hashes for a given file.
-    /// Used during crash recovery to skip re-uploading finished chunks.
-    pub async fn completed_chunks(&self, parent_id: &str) -> Result<Vec<String>, ToolError> {
+    /// Record one permanently-failed chunk and atomically return
+    /// `(completed, failed, total)`. This replaces the old O(N) `SCAN` over
+    /// every `jobs:state:*` key.
+    pub async fn record_chunk_failure(
+        &self,
+        parent_id: &str,
+    ) -> Result<(u32, u32, u32), ToolError> {
         let mut conn = self.get_connection().await?;
-        let key = format!("jobs:chunks:{parent_id}");
-        let members: Vec<String> = conn.smembers(&key).await?;
-        Ok(members)
+        let key = format!("jobs:chunk_tracker:{parent_id}");
+        let script = r#"
+            local failed = redis.call('HINCRBY', KEYS[1], 'failed', 1)
+            local completed = tonumber(redis.call('HGET', KEYS[1], 'completed') or '0')
+            local total = tonumber(redis.call('HGET', KEYS[1], 'total') or '0')
+            return {completed, failed, total}
+        "#;
+        let (completed, failed, total): (u32, u32, u32) = redis::cmd("EVAL")
+            .arg(script)
+            .arg(1)
+            .arg(&key)
+            .query_async(&mut conn)
+            .await?;
+        Ok((completed, failed, total))
     }
 
-    /// Returns the number of chunk jobs for a parent that are NOT yet
-    /// in a terminal state (completed/failed/cancelled).
-    /// Uses SCAN over jobs:state:* keys to find chunk entries with the given parent.
-    pub async fn live_chunk_count(&self, parent_id: &str) -> Result<u32, ToolError> {
+    /// Read `(completed, failed, total)` without mutating the tracker.
+    pub async fn chunk_tracker_state(
+        &self,
+        parent_id: &str,
+    ) -> Result<Option<(u32, u32, u32)>, ToolError> {
         let mut conn = self.get_connection().await?;
-        let keys: Vec<String> = {
-            let iter = conn.scan_match("jobs:state:*").await.map_err(|e| {
-                tracing::error!(error = %e, "Failed to scan for chunk state keys");
-                ToolError::from(e)
-            })?;
-            let res: Vec<Result<String, _>> = iter.collect().await;
-            res.into_iter().filter_map(|r| r.ok()).collect()
-        };
-
-        let mut count = 0u32;
-        for state_key in keys {
-            let (kind, status, p_id): (Option<String>, Option<String>, Option<String>) =
-                redis::cmd("HMGET")
-                    .arg(&state_key)
-                    .arg("kind")
-                    .arg("status")
-                    .arg("parent_job_id")
-                    .query_async(&mut conn)
-                    .await?;
-            if kind.as_deref() == Some("chunk")
-                && p_id.as_deref() == Some(parent_id)
-                && !matches!(
-                    status.as_deref(),
-                    Some("completed") | Some("failed") | Some("cancelled")
-                )
-            {
-                count += 1;
-            }
+        let key = format!("jobs:chunk_tracker:{parent_id}");
+        let values: Vec<Option<u32>> = redis::cmd("HMGET")
+            .arg(&key)
+            .arg("completed")
+            .arg("failed")
+            .arg("total")
+            .query_async(&mut conn)
+            .await?;
+        match (
+            values.first().copied().flatten(),
+            values.get(1).copied().flatten(),
+            values.get(2).copied().flatten(),
+        ) {
+            (Some(c), Some(f), Some(t)) => Ok(Some((c, f, t))),
+            _ => Ok(None),
         }
-        Ok(count)
     }
 
-    /// Store a chunk's metadata in a Redis hash for later manifest assembly.
-    /// Key: `jobs:chunk_results:<file_hash>`, field: chunk_index, value: JSON.
+    /// Store a chunk's metadata and bump both the progress counter and the
+    /// completed count in the tracker. Returns the progress count.
     pub async fn complete_chunk(
         &self,
         _chunk_id: &str,
@@ -648,20 +737,21 @@ impl RedisService {
         let mut conn = self.get_connection().await?;
         let result_key = format!("jobs:chunk_results:{parent_id}");
         let count_key = format!("jobs:counter:{parent_id}");
+        let tracker_key = format!("jobs:chunk_tracker:{parent_id}");
         let json = serde_json::to_string(&chunk_ref)?;
 
-        let (count,): (u32,) = redis::pipe()
-            .atomic()
-            .hset(&result_key, chunk_index, json)
-            .ignore()
-            .incr(&count_key, 1)
-            .query_async(&mut conn)
-            .await?;
+        let mut pipe = redis::pipe();
+        pipe.atomic();
+        pipe.hset(&result_key, chunk_index, json).ignore();
+        pipe.incr(&count_key, 1);
+        pipe.cmd("HINCRBY")
+            .arg(&tracker_key)
+            .arg("completed")
+            .arg(1i64);
+        let (count, _completed): (u32, i64) = pipe.query_async(&mut conn).await?;
 
-        // Auto-expire chunk tracking keys after 7 days
-        let ttl_secs = 7 * 24 * 3600;
-        let _: () = conn.expire(&result_key, ttl_secs).await?;
-        let _: () = conn.expire(&count_key, ttl_secs).await?;
+        let _: () = conn.expire(&result_key, CHUNK_TRACKER_TTL_SECS).await?;
+        let _: () = conn.expire(&count_key, CHUNK_TRACKER_TTL_SECS).await?;
 
         Ok(count)
     }
@@ -685,63 +775,19 @@ impl RedisService {
         Ok(results)
     }
 
-    /// Remove all chunk result data for a file. Called after finalization.
+    /// Remove all chunk coordination data for a file. Called after finalization.
     pub async fn cleanup_chunk_results(&self, parent_id: &str) -> Result<(), ToolError> {
         let mut conn = self.get_connection().await?;
-        let key = format!("jobs:chunk_results:{parent_id}");
-        let _: () = conn.del(&key).await?;
-        let chunks_key = format!("jobs:chunks:{parent_id}");
-        let _: () = conn.del(&chunks_key).await?;
+        let keys = [
+            format!("jobs:chunk_results:{parent_id}"),
+            format!("jobs:counter:{parent_id}"),
+            format!("jobs:chunk_tracker:{parent_id}"),
+        ];
+        let _: () = conn.del(&keys).await?;
         Ok(())
     }
 
-    /// Finds orphaned chunks — chunk tracking keys whose file no longer exists
-    /// in MongoDB. Returns the list of orphaned file hashes.
-    pub async fn find_orphaned_chunks(&self) -> Result<Vec<String>, ToolError> {
-        let mut conn = self.get_connection().await?;
-
-        let keys: Vec<String> = redis::cmd("KEYS")
-            .arg("jobs:chunks:*")
-            .query_async(&mut conn)
-            .await?;
-
-        let mut orphaned = Vec::new();
-        for key in keys {
-            let file_hash = key.strip_prefix("jobs:chunks:").unwrap_or(&key).to_string();
-            orphaned.push(file_hash);
-        }
-
-        Ok(orphaned)
-    }
-
-    /// Cleans up orphaned chunk tracking keys by cross-referencing with
-    /// MongoService. Removes Redis entries for files that no longer exist
-    /// in MongoDB. Returns the number of cleaned keys.
-    pub async fn cleanup_orphaned_chunks(&self, mongo: &MongoService) -> Result<usize, ToolError> {
-        let orphans = self.find_orphaned_chunks().await?;
-        let mut conn = self.get_connection().await?;
-        let mut cleaned = 0usize;
-
-        for file_hash in &orphans {
-            match mongo.get_file_job(file_hash).await {
-                Ok(Some(_)) => {}
-                Ok(None) => {
-                    let key = format!("jobs:chunks:{file_hash}");
-                    let _: () = conn.del(&key).await?;
-                    cleaned += 1;
-                    tracing::info!(file_hash = %file_hash, "Cleaned up orphaned chunk tracking key");
-                }
-                Err(e) => {
-                    tracing::warn!(file_hash = %file_hash, error = %e, "Could not check file existence")
-                }
-            }
-        }
-
-        Ok(cleaned)
-    }
-
     /// Publish a progress event to the job's progress channel.
-    /// Idempotent: if no subscriber is listening, the PUBLISH is a no-op.
     pub async fn publish_progress(
         &self,
         job_id: &str,
@@ -753,10 +799,27 @@ impl RedisService {
         let _: () = conn.publish(channel, payload).await?;
         Ok(())
     }
+
+    /// Subscribe to progress channels for a set of jobs. The caller must
+    /// subscribe *before* checking durable state so a fast terminal event
+    /// cannot be missed (subscribe-then-check).
+    pub async fn subscribe_progress(
+        &self,
+        job_ids: &[String],
+    ) -> Result<redis::aio::PubSub, ToolError> {
+        let mut pubsub = self.client.get_async_pubsub().await?;
+        if !job_ids.is_empty() {
+            let channels: Vec<String> = job_ids
+                .iter()
+                .map(|id| format!("jobs:progress:{id}"))
+                .collect();
+            pubsub.subscribe(channels).await?;
+        }
+        Ok(pubsub)
+    }
 }
 
 /// Lightweight handle for publishing progress events from a job handler.
-/// Clonable and cheap — holds only a job_id and a clone of `Arc<RedisService>`.
 #[derive(Clone)]
 pub struct ProgressReporter {
     job_id: String,
@@ -813,7 +876,6 @@ impl ProgressReporter {
 }
 
 /// Splits a `"kind:uuid"` member string into `(JobKind, uuid_string)`.
-/// Returns `None` if the format is unrecognised — those entries are skipped.
 fn parse_job_member(raw: &str) -> Option<(JobKind, String)> {
     let (prefix, id) = raw.split_once(':')?;
     let kind = match prefix {
@@ -873,5 +935,12 @@ mod tests {
         let result = parse_job_member("file:").unwrap();
         assert!(matches!(result.0, JobKind::File));
         assert_eq!(result.1, "");
+    }
+
+    #[test]
+    fn test_delayed_score_roundtrip() {
+        let (ts, shard) = decode_delayed_score(delayed_score(1_700_000_000, 7));
+        assert_eq!(ts, 1_700_000_000);
+        assert_eq!(shard, 7);
     }
 }

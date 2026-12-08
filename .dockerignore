@@ -1,0 +1,7 @@
+target/
+.git/
+*.md
+*.yaml
+*.yml
+run_*.sh
+static/

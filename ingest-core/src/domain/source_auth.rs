@@ -72,6 +72,44 @@ impl std::fmt::Display for SourceAuth {
     }
 }
 
+/// Concrete result of resolving [`SourceAuth`] for a download.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedSourceAuth {
+    /// No dynamic auth — static YAML headers (if any) apply.
+    None,
+    /// OAuth access token, sent as `Authorization: Bearer <token>`.
+    Bearer(String),
+    /// S3 pre-signed URL — auth is encoded in the URL.
+    PresignedUrl(Url),
+}
+
+impl Default for ResolvedSourceAuth {
+    fn default() -> Self {
+        Self::None
+    }
+}
+
+impl ResolvedSourceAuth {
+    pub fn bearer(&self) -> Option<&str> {
+        match self {
+            Self::Bearer(token) => Some(token),
+            _ => None,
+        }
+    }
+
+    pub fn presigned_url(&self) -> Option<&Url> {
+        match self {
+            Self::PresignedUrl(url) => Some(url),
+            _ => None,
+        }
+    }
+
+    /// Use the pre-signed URL when present, otherwise the resource URL.
+    pub fn resolve_url<'a>(&'a self, fallback: &'a Url) -> &'a Url {
+        self.presigned_url().unwrap_or(fallback)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

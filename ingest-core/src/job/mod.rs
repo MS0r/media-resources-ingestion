@@ -19,4 +19,4 @@ pub use batch::Batch;
 pub use chunk::ChunkJob;
 pub use file::{FileJob, FileJobSpec};
 pub use job_outcome::{JobEffect, JobOutcome};
-pub use status::JobStatus;
+pub use status::{JobState, JobStatus};

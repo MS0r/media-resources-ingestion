@@ -45,6 +45,15 @@ pub struct FileJob {
     pub updated_at: DateTime<Utc>,
     pub file_hash: Option<String>,
     pub error: Option<String>,
+    /// Worker that currently owns the running lease.
+    #[serde(default)]
+    pub worker_id: Option<String>,
+    #[serde(default)]
+    pub started_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub finished_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub retry_after: Option<DateTime<Utc>>,
     /// Per-job chunk size from the ingestion YAML (e.g. "64MB").
     /// Falls back to the server TOML config when absent (upgraded jobs).
     #[serde(default)]
@@ -78,6 +87,10 @@ mod tests {
             updated_at: Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap(),
             file_hash: None,
             error: None,
+            worker_id: None,
+            started_at: None,
+            finished_at: None,
+            retry_after: None,
             chunk_size: Some("128MB".into()),
         }
     }
