@@ -6,6 +6,7 @@ services:
       - "6379:6379"
     volumes:
       - redis_data:/data
+
   mongodb:
     image: mongo:latest
     environment:
@@ -15,6 +16,20 @@ services:
       - "27017:27017"
     volumes:
       - mongo_data:/data/db
+
+  ingest-server:
+    build: .
+    container_name: ingest-server
+    depends_on:
+      - redis
+      - mongodb
+    environment:
+      REDIS_URI: redis://redis:6379
+      MONGODB_URI: mongodb://root:example@mongodb:27017
+      RUST_LOG: info
+    ports:
+      - "50051:50051"
+
 volumes:
   redis_data:
   mongo_data:

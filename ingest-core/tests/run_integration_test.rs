@@ -3,12 +3,14 @@ mod common;
 use std::io::Write;
 use std::path::PathBuf;
 
+use chrono::Utc;
 use common::Infra;
-use ingest_core::OutputFormat;
-use ingest_core::config::RunConfig;
-use ingest_core::enqueue;
-use ingest_core::models::load_config;
-use ingest_core::{AppConfig, MongoService, TomlRawConfig, ToolError};
+use ingest_core::intake::{Batch, FileJob, FileJobSpec, load_config};
+use ingest_core::{
+    AppConfig, JobState, JobStatus, Metadata, MongoService, OutputFormat, Provider, RunConfig,
+    TomlRawConfig, ToolError, enqueue,
+};
+use url::Url;
 
 const TOML_TEST: &str = r#"
 [scheduler]
@@ -229,4 +231,134 @@ async fn run_dry_run_invalid_scheme_fails() {
     let yaml_config = load_config(&yaml_path).expect("load test YAML");
     let err = enqueue(&config, &yaml_config.resources).await.unwrap_err();
     assert!(matches!(err, ToolError::ValidationError(_)));
+}
+
+fn sample_file_job(id: &str, batch_id: &str, status: JobStatus) -> FileJob {
+    let now = Utc::now();
+    FileJob {
+        _id: id.to_string(),
+        batch_id: batch_id.to_string(),
+        spec: FileJobSpec {
+            id: id.to_string(),
+            url: Url::parse("https://example.com/file.bin").unwrap(),
+            name: None,
+            dest: None,
+            config: None,
+        },
+        priority: 0,
+        status,
+        retry_count: 0,
+        created_at: now,
+        updated_at: now,
+        file_hash: None,
+        error: None,
+        worker_id: None,
+        started_at: None,
+        finished_at: None,
+        retry_after: None,
+        chunk_size: None,
+    }
+}
+
+/// Batch status must be derived from child jobs, not the batch's stored
+/// (never-updated) status field.
+#[tokio::test]
+async fn batch_status_is_derived_from_child_jobs() {
+    let infra = common::infra().await;
+    let mongo = MongoService::new(&infra.mongo_uri, 1, 16)
+        .await
+        .expect("mongo connect");
+
+    let batch_id = uuid::Uuid::new_v4().to_string();
+    let j1 = format!("job-a-{batch_id}");
+    let j2 = format!("job-b-{batch_id}");
+    let batch = Batch {
+        _id: batch_id.clone(),
+        created_at: Utc::now(),
+        yaml_path: PathBuf::from("test.yaml"),
+        status: JobStatus::Pending,
+        job_ids: vec![j1.clone(), j2.clone()],
+    };
+    mongo.save_batch(&batch).await.unwrap();
+    mongo
+        .save_file_job(&sample_file_job(&j1, &batch_id, JobStatus::Pending))
+        .await
+        .unwrap();
+    mongo
+        .save_file_job(&sample_file_job(&j2, &batch_id, JobStatus::Pending))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        mongo.derive_batch_status(&batch).await.unwrap(),
+        JobState::Pending
+    );
+
+    mongo
+        .mark_file_job_running(&j1, "worker-test")
+        .await
+        .unwrap();
+    assert_eq!(
+        mongo.derive_batch_status(&batch).await.unwrap(),
+        JobState::Running
+    );
+
+    mongo.mark_job_completed(&j1).await.unwrap();
+    assert_eq!(
+        mongo.derive_batch_status(&batch).await.unwrap(),
+        JobState::Pending,
+        "one running job finished, the other is still pending"
+    );
+
+    mongo.mark_job_completed(&j2).await.unwrap();
+    assert_eq!(
+        mongo.derive_batch_status(&batch).await.unwrap(),
+        JobState::Completed
+    );
+}
+
+/// A legacy/empty placeholder row must not count as a dedup hit, otherwise a
+/// failed upload poisons every future attempt for the same content.
+#[tokio::test]
+async fn empty_placeholder_is_not_a_dedup_hit() {
+    let infra = common::infra().await;
+    let mongo = MongoService::new(&infra.mongo_uri, 1, 16)
+        .await
+        .expect("mongo connect");
+
+    let hash = format!("dedup-{}", uuid::Uuid::new_v4());
+    let url = Url::parse("https://example.com/file.bin").unwrap();
+    let placeholder = Metadata::new(
+        hash.clone(),
+        url.clone(),
+        Provider::Local,
+        String::new(),
+        0,
+        None,
+        "application/octet-stream".into(),
+    );
+    mongo.insert_test_metadata(&placeholder).await.unwrap();
+
+    assert!(
+        mongo.find_materialised_file(&hash).await.unwrap().is_none(),
+        "empty storage_path must not be treated as materialised"
+    );
+
+    // Successful upload writes the real metadata and increments the refcount.
+    let real = Metadata::new(
+        hash.clone(),
+        url,
+        Provider::Local,
+        "/tmp/real-file.bin".into(),
+        1024,
+        None,
+        "application/octet-stream".into(),
+    );
+    mongo.complete_job(real, "dedup-test-job").await.unwrap();
+
+    let stored = mongo.get_file_metadata(&hash).await.unwrap().unwrap();
+    assert_eq!(stored.storage_path, "/tmp/real-file.bin");
+    assert_eq!(stored.duplicate_reference_count, 2);
+
+    mongo.delete_test_metadata(&hash).await.ok();
 }

@@ -17,13 +17,11 @@ use common::Infra;
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use futures_util::StreamExt;
-use ingest_core::AppConfig;
-use ingest_core::config::toml::load_toml;
 use ingest_core::grpc::proto::ingest_service_client::IngestServiceClient;
 use ingest_core::grpc::proto::ingest_service_server::IngestServiceServer;
 use ingest_core::grpc::{self, proto};
-use ingest_core::models::{ChunkRef, Manifest, Metadata};
-use ingest_core::services::Services;
+use ingest_core::intake::load_toml;
+use ingest_core::{AppConfig, ChunkRef, Manifest, Metadata, Provider, Services};
 use mongodb::bson::DateTime as MongoDateTime;
 use sha2::{Digest, Sha256};
 use std::io::Write;
@@ -130,7 +128,7 @@ async fn download_file_non_chunked_roundtrip() {
     let metadata = Metadata {
         file_hash: file_hash.clone(),
         original_url: url::Url::parse("https://example.com/file.bin").unwrap(),
-        storage_provider: ingest_core::storage::Provider::Local,
+        storage_provider: Provider::Local,
         storage_path: stored_path.clone(),
         original_file_size: payload.len() as u64,
         compressed_file_size: None,
@@ -231,7 +229,7 @@ async fn download_file_chunked_gzip_roundtrip() {
     let metadata = Metadata {
         file_hash: file_hash.clone(),
         original_url: url::Url::parse("https://example.com/big.bin").unwrap(),
-        storage_provider: ingest_core::storage::Provider::Local,
+        storage_provider: Provider::Local,
         storage_path: dir.to_string_lossy().to_string(),
         original_file_size: 4096,
         compressed_file_size: Some(4096),

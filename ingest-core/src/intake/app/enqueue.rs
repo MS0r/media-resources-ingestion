@@ -1,0 +1,432 @@
+//! Enqueue use case — validates resources, applies config inheritance, and
+//! persists + enqueues batches and file jobs via ports.
+
+use uuid::Uuid;
+
+use crate::{
+    shared::domain::{
+        error::CoreError,
+        state::{JobState, JobStatus},
+    },
+    storage::domain::Provider,
+};
+
+use super::super::domain::{
+    AppConfig, Batch, Destination, FileJob, FileJobSpec, Resource, ResourceLevelConfig,
+};
+use super::ports::{IntakeJobRepo, IntakeQueue, UrlPreflighter};
+
+fn parent_values(mut res: Resource, config: &AppConfig) -> (Resource, i32) {
+    let resource_priority = res.priority.unwrap_or(config.priority);
+
+    let cfg = res.config.get_or_insert_with(ResourceLevelConfig::default);
+
+    if cfg.compression_override.is_none() {
+        cfg.compression_override = config.compression_override.clone();
+    }
+    if cfg.headers.is_none() {
+        cfg.headers = config.headers.clone();
+    }
+    if cfg.quality.is_none() {
+        cfg.quality = config.quality;
+    }
+    if cfg.source_auth.is_none() {
+        cfg.source_auth = config.source_auth.clone();
+    }
+
+    let dest = res.dest.get_or_insert_with(|| Destination {
+        provider: Some(Provider::from(config.default_provider.clone())),
+        path: Some(config.default_path.clone()),
+    });
+    if dest.provider.is_none() {
+        dest.provider = Some(Provider::from(config.default_provider.clone()));
+    }
+    if dest.path.is_none() {
+        dest.path = Some(config.default_path.clone());
+    }
+
+    (res, resource_priority)
+}
+
+/// Enqueue using already-constructed ports. The gRPC server and composition
+/// entrypoint use this so `Enqueue` does not rebuild Mongo/Redis pools and
+/// re-run index creation on every request.
+pub async fn enqueue_with_ports(
+    config: &AppConfig,
+    resources: &[Resource],
+    queue: &dyn IntakeQueue,
+    repo: &dyn IntakeJobRepo,
+    preflighter: &dyn UrlPreflighter,
+) -> Result<String, CoreError> {
+    tracing::info!(resources = resources.len(), "Config loaded");
+
+    if resources.is_empty() {
+        tracing::warn!("Empty YAML file - no jobs created");
+        return Ok(String::new());
+    }
+
+    let mut urls = std::collections::HashSet::new();
+    for resource in resources {
+        if !urls.insert(resource.url.as_str()) {
+            tracing::error!("Duplicate URL found in YAML: {}", resource.url);
+            return Err(CoreError::ValidationError(
+                "Duplicate URL found in YAML".to_string(),
+            ));
+        }
+    }
+
+    if config.dry_run {
+        validate_dry_run(resources, preflighter).await?;
+        return Ok(String::new());
+    }
+
+    if config.max_pending_jobs > 0 {
+        let pending = repo.count_jobs_with_status(JobState::Pending).await?;
+        let requested = resources.len() as u64;
+        if pending + requested > config.max_pending_jobs as u64 {
+            return Err(CoreError::ValidationError(format!(
+                "Enqueue would exceed scheduler.max_pending_jobs ({} pending + {} new > {})",
+                pending, requested, config.max_pending_jobs
+            )));
+        }
+    }
+
+    let temp_dir = &config.temp_dir;
+    tokio::fs::create_dir_all(temp_dir).await?;
+
+    let batch_id = Uuid::new_v4().to_string();
+    let mut batch = Batch {
+        _id: batch_id.clone(),
+        created_at: chrono::Utc::now(),
+        yaml_path: config.yaml_path.clone(),
+        status: JobStatus::Pending,
+        job_ids: vec![],
+    };
+
+    for resource in resources {
+        let (res, resource_priority) = parent_values(resource.clone(), config);
+
+        let spec = FileJobSpec {
+            id: res.id.clone(),
+            url: res.url.clone(),
+            name: res.name.clone(),
+            dest: res.dest.clone(),
+            config: res.config.clone(),
+        };
+
+        let file_job = FileJob {
+            _id: resource.id.clone(),
+            batch_id: batch_id.clone(),
+            spec,
+            priority: resource_priority,
+            status: JobStatus::Pending,
+            retry_count: 0,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+            file_hash: None,
+            error: None,
+            worker_id: None,
+            started_at: None,
+            finished_at: None,
+            retry_after: None,
+            chunk_size: Some(config.chunk_size.clone()),
+        };
+        batch.job_ids.push(file_job._id.clone());
+        tracing::debug!(job_id=%file_job._id,"Inserted file job from the batch id: {}", batch._id);
+        repo.save_file_job(&file_job).await?;
+        queue
+            .enqueue_file_job(&file_job, config.shard_count)
+            .await?;
+    }
+
+    tracing::info!(batch_id = %batch._id, "Batch created");
+    repo.save_batch(&batch).await?;
+    queue.enqueue_batch(&batch).await?;
+
+    Ok(batch_id)
+}
+
+/// Validate YAML configuration and preflight URLs without downloading.
+async fn validate_dry_run(
+    resources: &[Resource],
+    preflighter: &dyn UrlPreflighter,
+) -> Result<(), CoreError> {
+    println!("Dry-run mode: validating configuration...");
+    println!("Found {} resources to validate\n", resources.len());
+
+    let mut all_valid = true;
+
+    for resource in resources {
+        print!("  Checking {} ... ", resource.url);
+        use std::io::Write;
+        std::io::stdout().flush().ok();
+
+        match preflighter.preflight_url(&resource.url).await {
+            Ok(info) => {
+                println!("OK ({info})");
+            }
+            Err(e) => {
+                println!("FAILED: {e}");
+                all_valid = false;
+            }
+        }
+    }
+
+    if all_valid {
+        println!("\nAll resources validated successfully.");
+        Ok(())
+    } else {
+        eprintln!("\nSome resources failed validation.");
+        Err(CoreError::ValidationError(
+            "Some resources failed validation".to_string(),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::intake::domain::OutputFormat;
+    use crate::shared::domain::Headers;
+    use crate::storage::domain::Provider;
+    use url::Url;
+
+    fn resource_with_dest(provider: Option<Provider>, path: Option<String>) -> Resource {
+        Resource {
+            id: uuid::Uuid::new_v4().to_string(),
+            url: Url::parse("https://example.com/f.png").unwrap(),
+            name: None,
+            priority: None,
+            dest: Some(Destination { provider, path }),
+            config: None,
+        }
+    }
+
+    fn resource_no_dest() -> Resource {
+        Resource {
+            id: uuid::Uuid::new_v4().to_string(),
+            url: Url::parse("https://example.com/f.png").unwrap(),
+            name: None,
+            priority: None,
+            dest: None,
+            config: None,
+        }
+    }
+
+    fn test_config() -> AppConfig {
+        AppConfig {
+            redis_uri: "redis://localhost".into(),
+            mongo_uri: "mongodb://localhost".into(),
+            file_workers: 0,
+            chunk_workers: 0,
+            max_pending_jobs: 0,
+            max_per_host: 0,
+            job_timeout_secs: 0,
+            compression_threshold_mb: 0,
+            compression_quality: 0,
+            compression_timeout_secs: 0,
+            default_provider: "local".into(),
+            default_path: "/default/path".into(),
+            chunk_size: "".into(),
+            temp_dir: "".into(),
+            running_job_ttl_secs: 0,
+            max_retries: 0,
+            backoff_secs: vec![],
+            mongo_pool_min: 1,
+            mongo_pool_max: 16,
+            shard_count: 16,
+            worker_id: 0,
+            shutdown_grace_secs: 30,
+            compression_override: None,
+            headers: None,
+            quality: None,
+            source_auth: None,
+            yaml_path: std::path::PathBuf::new(),
+            priority: 0,
+            dry_run: false,
+            follow: false,
+            output: OutputFormat::Table,
+        }
+    }
+
+    fn resource_with_config(headers: Option<Headers>) -> Resource {
+        Resource {
+            id: uuid::Uuid::new_v4().to_string(),
+            url: Url::parse("https://example.com/f.png").unwrap(),
+            name: None,
+            priority: None,
+            dest: None,
+            config: Some(ResourceLevelConfig {
+                compression_override: None,
+                quality: None,
+                headers,
+                source_auth: None,
+            }),
+        }
+    }
+
+    fn resource_no_config() -> Resource {
+        Resource {
+            id: uuid::Uuid::new_v4().to_string(),
+            url: Url::parse("https://example.com/f.png").unwrap(),
+            name: None,
+            priority: None,
+            dest: None,
+            config: None,
+        }
+    }
+
+    fn resource_with_quality(quality: Option<u8>) -> Resource {
+        Resource {
+            id: uuid::Uuid::new_v4().to_string(),
+            url: Url::parse("https://example.com/f.png").unwrap(),
+            name: None,
+            priority: None,
+            dest: None,
+            config: Some(ResourceLevelConfig {
+                compression_override: None,
+                quality,
+                headers: None,
+                source_auth: None,
+            }),
+        }
+    }
+
+    #[test]
+    fn inherits_full_dest_when_resource_has_none() {
+        let res = resource_no_dest();
+        let (updated, _) = parent_values(res, &test_config());
+        let d = updated.dest.unwrap();
+        assert_eq!(d.provider.unwrap().to_string(), "local");
+        assert_eq!(d.path.unwrap(), "/default/path");
+    }
+
+    #[test]
+    fn keeps_resource_dest_when_fully_specified() {
+        let res = resource_with_dest(Some(Provider::S3), Some("/custom".to_string()));
+        let (updated, _) = parent_values(res, &test_config());
+        let d = updated.dest.unwrap();
+        assert_eq!(d.provider.unwrap().to_string(), "s3");
+        assert_eq!(d.path.unwrap(), "/custom");
+    }
+
+    #[test]
+    fn fills_missing_provider_from_parent() {
+        let res = resource_with_dest(None, Some("/custom".to_string()));
+        let (updated, _) = parent_values(res, &test_config());
+        let d = updated.dest.unwrap();
+        assert_eq!(d.provider.unwrap().to_string(), "local");
+        assert_eq!(d.path.unwrap(), "/custom");
+    }
+
+    #[test]
+    fn fills_missing_path_from_parent() {
+        let res = resource_with_dest(Some(Provider::S3), None);
+        let (updated, _) = parent_values(res, &test_config());
+        let d = updated.dest.unwrap();
+        assert_eq!(d.provider.unwrap().to_string(), "s3");
+        assert_eq!(d.path.unwrap(), "/default/path");
+    }
+
+    #[test]
+    fn inherits_appconfig_default_dest_when_resource_has_no_dest() {
+        let res = resource_no_dest();
+        let (updated, _) = parent_values(res, &test_config());
+        let d = updated.dest.unwrap();
+        assert_eq!(d.provider.unwrap().to_string(), "local");
+        assert_eq!(d.path.unwrap(), "/default/path");
+    }
+
+    #[test]
+    fn inherits_headers_when_resource_has_no_config() {
+        let mut config = test_config();
+        config.headers = Some(Headers {
+            authorization: Some("Bearer token".to_string()),
+            cookie: None,
+        });
+        let res = resource_no_config();
+        let (updated, _) = parent_values(res, &config);
+        assert_eq!(
+            updated
+                .config
+                .unwrap()
+                .headers
+                .unwrap()
+                .authorization
+                .unwrap(),
+            "Bearer token"
+        );
+    }
+
+    #[test]
+    fn keeps_resource_headers_when_specified() {
+        let mut config = test_config();
+        config.headers = Some(Headers {
+            authorization: Some("Bearer token".to_string()),
+            cookie: None,
+        });
+        let res = resource_with_config(Some(Headers {
+            authorization: Some("Custom".to_string()),
+            cookie: None,
+        }));
+        let (updated, _) = parent_values(res, &config);
+        assert_eq!(
+            updated
+                .config
+                .unwrap()
+                .headers
+                .unwrap()
+                .authorization
+                .unwrap(),
+            "Custom"
+        );
+    }
+
+    #[test]
+    fn inherits_headers_into_existing_config() {
+        let mut config = test_config();
+        config.headers = Some(Headers {
+            authorization: Some("Bearer token".to_string()),
+            cookie: None,
+        });
+        let res = resource_with_config(None);
+        let (updated, _) = parent_values(res, &config);
+        assert_eq!(
+            updated
+                .config
+                .unwrap()
+                .headers
+                .unwrap()
+                .authorization
+                .unwrap(),
+            "Bearer token"
+        );
+    }
+
+    #[test]
+    fn inherits_quality_when_resource_has_no_config() {
+        let mut config = test_config();
+        config.quality = Some(85);
+        let res = resource_no_config();
+        let (updated, _) = parent_values(res, &config);
+        assert_eq!(updated.config.unwrap().quality.unwrap(), 85);
+    }
+
+    #[test]
+    fn inherits_quality_into_existing_config() {
+        let mut config = test_config();
+        config.quality = Some(85);
+        let res = resource_with_quality(None);
+        let (updated, _) = parent_values(res, &config);
+        assert_eq!(updated.config.unwrap().quality.unwrap(), 85);
+    }
+
+    #[test]
+    fn keeps_resource_quality_when_specified() {
+        let mut config = test_config();
+        config.quality = Some(85);
+        let res = resource_with_quality(Some(90));
+        let (updated, _) = parent_values(res, &config);
+        assert_eq!(updated.config.unwrap().quality.unwrap(), 90);
+    }
+}

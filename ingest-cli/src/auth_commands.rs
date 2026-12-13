@@ -1,4 +1,4 @@
-use ingest_core::auth::{
+use ingest_core::acquisition::{
     DropboxAuth, GdriveAuth, dropbox_auth_flow, gdrive_auth_flow, load_auth_config,
     save_auth_config,
 };

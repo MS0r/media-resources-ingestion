@@ -1,3 +1,9 @@
 /target
 .env
 config-test.yaml
+.ingest/grafana/
+plans/
+static/
+prove.sh
+run_test.sh
+run-integration-tests.sh

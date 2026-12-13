@@ -17,12 +17,12 @@ use std::net::TcpListener as StdTcpListener;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use ingest_core::config::RunConfig;
-use ingest_core::models::{AppConfig, OutputFormat, load_config};
-use ingest_core::services::Services;
-use ingest_core::services::redis::RedisService;
-use ingest_core::worker::{Shutdown, Worker};
-use ingest_core::{MongoService, TomlRawConfig, enqueue};
+use ingest_core::intake::load_config;
+use ingest_core::scheduling::RedisService;
+use ingest_core::{
+    AppConfig, MongoService, OutputFormat, RunConfig, Services, Shutdown, TomlRawConfig, Worker,
+    enqueue,
+};
 
 const TOML_SMALL_CHUNK: &str = r#"
 [scheduler]
@@ -197,7 +197,7 @@ async fn wait_for_metadata(
     mongo: &MongoService,
     file_hash: &str,
     timeout_secs: u64,
-) -> ingest_core::models::Metadata {
+) -> ingest_core::Metadata {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
     loop {
         if let Ok(Some(meta)) = mongo.get_file_metadata(file_hash).await {
