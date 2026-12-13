@@ -30,48 +30,6 @@ services:
     ports:
       - "50051:50051"
 
-  loki:
-    image: grafana/loki:2.9.0
-    container_name: loki
-    ports:
-      - "3100:3100"
-    volumes:
-      - .ingest/grafana/loki-config.yaml:/etc/loki/local-config.yaml:ro
-    command: -config.file=/etc/loki/local-config.yaml
-
-  prometheus:
-    image: prom/prometheus:latest
-    container_name: prometheus
-    ports:
-      - "9090:9090"
-
-  alloy:
-    image: grafana/alloy:latest
-    container_name: alloy
-    depends_on:
-      - loki
-    ports:
-      - "12345:12345"
-    volumes:
-      - ./.ingest/grafana/config.alloy:/etc/alloy/config.alloy:ro
-      - /var/run/docker.sock:/var/run/docker.sock:ro
-    command: run /etc/alloy/config.alloy
-
-  grafana:
-    image: grafana/grafana:latest
-    container_name: grafana
-    depends_on:
-      - loki
-      - prometheus
-    ports:
-      - "3000:3000"
-    environment:
-      GF_SECURITY_ADMIN_PASSWORD: admin
-    volumes:
-      - ./.ingest/grafana/ds.yaml:/etc/grafana/provisioning/datasources/ds.yaml:ro
-      - grafana_data:/var/lib/grafana
-
 volumes:
   redis_data:
   mongo_data:
-  grafana_data:

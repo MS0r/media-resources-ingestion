@@ -44,7 +44,7 @@ All commands proxy through a gRPC server. The server auto-starts a background wo
 docker compose up -d                    # Redis :6379, MongoDB :27017
 cargo build -p ingest-cli               # or `cargo build` for full workspace
 ingest server                           # start gRPC server + worker
-ingest run config-test.yaml             # enqueue and follow progress
+ingest run config.yaml                  # enqueue and follow progress
 ```
 
 ## Configuration
@@ -235,8 +235,7 @@ Files larger than `compression.threshold_mb` (512 MB default) are automatically 
 
 ```bash
 cargo test -p ingest-core --lib              # unit tests (no deps)
-./run_test.sh                                # docker compose + cargo run config-test.yaml
-./run-integration-tests.sh                   # docker compose + integration tests
+cargo test -p ingest-core                    # full suite (unit + testcontainers integration tests)
 cargo fmt && cargo check
 ```
 

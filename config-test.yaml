@@ -1,7 +1,0 @@
-path: /mnt/c/Users/micka/Downloads
-priority: 0
-chunk_size: 128MB
-resources:
-  - url: https://download2390.mediafire.com/ftamv2gz3qjgOuvavqtp26IMfG6RTGWtquU_uhrbcG_CTlt3gjeduwbakuZk7IKFJdlTlcnCgVrGahfbPSt9B2Rruokx_X-907AsMpddh0hGQq3cAV-pQv2R3nq2MgV5ltV934mN43htdos-ljBd9dDxgb1YiNDvCcV11br1Epv2RxY/zzekhvjqpjhuec5/De5adCel7ls-16.06.2026-elamigos.rar
-    priority: 10
-    name: dead_cells

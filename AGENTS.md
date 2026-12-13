@@ -7,31 +7,18 @@ README is the architecture reference; this file is the gotchas reference.
 
 ```bash
 docker compose -f compose.dev.yml up -d   # minimal: Redis + MongoDB (root/example)
-docker compose up -d                      # full: + Grafana/Loki/Prometheus/Alloy/ingest-server
+docker compose up -d                      # full: Redis + MongoDB + ingest-server
 cargo build -p ingest-cli                 # builds ingest-core + ingest-cli
 cargo test -p ingest-core --lib           # unit tests, no external deps
 cargo test -p ingest-core                 # FULL suite — self-contained, needs Docker:
                                           # each integration test starts its own
                                           # mongo+redis via testcontainers (see
                                           # tests/common/mod.rs)
-./run_test.sh                             # compose.dev down -v + up + cargo run -p ingest-server
-./run-integration-tests.sh                # docker compose up + cargo test -p ingest-core --test run_integration_test
 cargo fmt && cargo check                  # pre-commit / pre-PR
 ```
 
 Setting `MONGODB_URI` / `REDIS_URI` env vars makes every test skip
-container startup and use those endpoints instead (this is what
-`run-integration-tests.sh` relies on). **Warning**: `run-integration-tests.sh`
-runs `docker compose down -v` on exit — it tears down the *root* compose
-project (same default project name as `compose.dev.yml`) and destroys its
-volumes. Don't run it while a dev stack you care about is up.
-
-`./run_test.sh` only starts the gRPC server, it does not run a YAML — open
-another terminal and `cargo run -p ingest-cli -- run config-test.yaml`.
-
-**`prove.sh` is broken** — it assigns `cargo run ...` to a shell variable
-without executing it, then tries arithmetic on the string. Don't use it;
-use `run_test.sh` or `run-integration-tests.sh` instead.
+container startup and use those endpoints instead.
 
 **System deps**:
 - `ffmpeg` + `ffprobe` on PATH (runtime, for video compression).
@@ -331,10 +318,6 @@ Integration test binaries:
   not "restore" a realistic threshold here.
 
 `RedisService::flush_db()` exists as a test-only helper.
-`run-integration-tests.sh` waits for Mongo+Redis readiness, exports
-`MONGODB_URI`/`REDIS_URI` defaults with `?authSource=admin` (bypassing
-container startup), and runs `cargo test -p ingest-core --test
-run_integration_test -- --nocapture`.
 
 ## Reassembly / Download (`DownloadFile` RPC)
 
@@ -471,9 +454,3 @@ means chunks were gzip-compressed. The per-chunk `ChunkRef.compression` (a
 - **Docker builder stage** requires `protoc`, `ffmpeg-dev` libs, `cmake`,
   `clang`, `ninja-build`, `golang-go` (for ffmpeg-next); runtime image has
   only `ffmpeg` + `ca-certificates` (see `Dockerfile`).
-- **Observability stack** (Grafana/Loki/Prometheus/Alloy) lives under
-  `.ingest/grafana/` and is activated only by the root `docker-compose.yml`.
-  **Bug**: `docker-compose.yml:39` mounts `.ingest/grafana/loki-config.yaml`
-  (with a dash) but the actual file is `loki_config.yaml` (underscore). The
-  Loki container fails to start until the mount path is renamed. The
-  `ds.yaml` and `config.alloy` mounts use the correct underscore name.
