@@ -1,9 +1,9 @@
 mod common;
 
 use chrono::Utc;
-use ingest_core::handlers::jobs::JobKind;
-use ingest_core::job::{FileJob, FileJobSpec, JobStatus};
-use ingest_core::services::redis::{RedisService, compute_shard, shard_key};
+use ingest_core::JobStatus;
+use ingest_core::intake::{FileJob, FileJobSpec};
+use ingest_core::scheduling::{JobKind, RedisService, compute_shard, shard_key};
 use url::Url;
 
 fn make_file_job(id: &str, priority: i32) -> FileJob {

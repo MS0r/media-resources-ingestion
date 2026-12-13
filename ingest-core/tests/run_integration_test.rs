@@ -5,15 +5,11 @@ use std::path::PathBuf;
 
 use chrono::Utc;
 use common::Infra;
-use ingest_core::OutputFormat;
-use ingest_core::config::RunConfig;
-use ingest_core::domain::JobState;
-use ingest_core::enqueue;
-use ingest_core::job::{Batch, FileJob, FileJobSpec, JobStatus};
-use ingest_core::models::Metadata;
-use ingest_core::models::load_config;
-use ingest_core::storage::Provider;
-use ingest_core::{AppConfig, MongoService, TomlRawConfig, ToolError};
+use ingest_core::intake::{Batch, FileJob, FileJobSpec, load_config};
+use ingest_core::{
+    AppConfig, JobState, JobStatus, Metadata, MongoService, OutputFormat, Provider, RunConfig,
+    TomlRawConfig, ToolError, enqueue,
+};
 use url::Url;
 
 const TOML_TEST: &str = r#"

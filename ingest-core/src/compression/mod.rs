@@ -1,17 +1,20 @@
-//! Compression strategies and execution.
-//!
-//! - [`generic`], [`image`], [`video`] — strategy enums plus the
-//!   [`generic::CompressionOverride`] umbrella that the YAML schema picks
-//!   from.
-//! - [`plan`] — `decide()` / `apply()` helpers that turn an override +
-//!   detected MIME into a concrete compression result.
+//! Compression phase: planning, strategy orchestration, and media/archive codecs.
 
-pub mod generic;
-pub mod image;
-pub mod plan;
-pub mod video;
+pub mod adapters;
+pub mod app;
+pub mod domain;
 
-pub use generic::{CompressionOverride, GenericCompressionStrategy, UniversalCompressionStrategy};
-pub use image::ImageCompressionStrategy;
-pub use plan::{AppliedCompression, CompressionPlan, decide, default_chunk_compression};
-pub use video::VideoCompressionStrategy;
+pub use app::{CompressionService, MediaCompressor, StreamDecompressor, apply};
+pub use domain::{
+    AppliedCompression, CompressionOverride, CompressionPlan, GenericCompressionStrategy,
+    ImageCompressionStrategy, UniversalCompressionStrategy, VideoCompressionStrategy, decide,
+    default_chunk_compression, generic_compression_extension, generic_compression_mime,
+    generic_compression_name, mime_to_extension,
+};
+
+// Temporary compatibility aliases for callers during migration.
+pub use domain::{generic, image, video};
+pub mod plan {
+    pub use super::app::apply;
+    pub use super::domain::plan::*;
+}

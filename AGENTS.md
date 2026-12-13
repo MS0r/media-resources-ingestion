@@ -77,10 +77,10 @@ Every CLI subcommand except `server` proxies through a gRPC server at
 `[::1]:50051` (`--server` or `INGEST_SERVER_ADDR`). Start it with
 `cargo run -p ingest-cli -- server` or `cargo run -p ingest-server`.
 The server auto-starts a worker via `Worker::new(...).spawn()`
-(`ingest-core/src/grpc/server.rs:528-529`).
+(`ingest-core/src/delivery/adapters/grpc/server.rs`).
 
 `ffmpeg_next::init().ok()` is now called only in
-`ingest-core/src/grpc/server.rs` (`serve()`). `ingest-cli` and `ingest-server`
+`ingest-core/src/delivery/adapters/grpc/server.rs` (`serve()`). `ingest-cli` and `ingest-server`
 no longer link `ffmpeg-next` directly.
 
 **The CLI is a pure gRPC client.** Follow mode uses the server-streaming
@@ -89,31 +89,33 @@ longer needs `REDIS_URI` or a direct Redis connection in the CLI process.
 
 ## Architecture
 
-Two-phase pipeline: **enqueue** (`bootstrap::enqueue` at
-`ingest-core/src/bootstrap.rs:44`, parse YAML → Mongo + Redis) → **worker**
-(`scheduler_loop` at `ingest-core/src/handlers/scheduler.rs:23`, `BZPOPMAX`
+`ingest-core` uses a **Phase-Based Hexagonal Architecture** (`shared/`, `intake/`, `acquisition/`, `compression/`, `storage/`, `scheduling/`, `delivery/`), each split into `domain/`, `app/`, `adapters/`.
+
+Two-phase pipeline: **enqueue** (`intake::enqueue` at
+`ingest-core/src/intake/mod.rs` / `intake/app/enqueue.rs`, parse YAML → Mongo + Redis) → **worker**
+(`scheduler_loop` at `ingest-core/src/scheduling/app/scheduler.rs`, `BZPOPMAX`
 dequeue → download → dedup → compress → store). Both phases share
 `AppConfig`.
 
-**Worker startup** (in `ingest-core/src/worker/worker.rs`) runs
+**Worker startup** (in `ingest-core/src/scheduling/app/worker.rs`) runs
 `recover_orphaned_jobs()` before joining the scheduler loop; recovered jobs
 are mirrored to Mongo. Parents in `awaiting_chunks` are not re-enqueued
 (their chunks continue independently). Construct via
 `Worker::new(services, shutdown, worker_id)` and call `.spawn()`.
 
 `Worker::new` consumes an `Arc<Shutdown>` whose `Shutdown::install()`
-(`ingest-core/src/worker/shutdown.rs`) registers a single SIGINT handler
+(`ingest-core/src/scheduling/app/shutdown.rs`) registers a single SIGINT handler
 that flips an atomic flag **and** a `tokio::sync::watch` channel (used by
 Tonic). Do not wire `tokio::signal::ctrl_c()` anywhere else — there should
 be one process-wide handler.
 
-**Canonical state machine**: `JobState` (`domain/status.rs`) is flat and
+**Canonical state machine**: `JobState` (`shared/domain/state.rs`) is flat and
 lowercase in both Mongo and Redis. Mongo is authoritative for durable
 status/timestamps; Redis holds queue entries, leases and the per-parent
 `jobs:chunk_tracker:<parent_id>` hash.
 
-**Scheduler dispatch** is in `ingest-core/src/handlers/scheduler.rs`. Job
-results come back as one of three `JobOutcome` variants (`job/job_outcome.rs`):
+**Scheduler dispatch** is in `ingest-core/src/scheduling/app/scheduler.rs`. Job
+results come back as one of three `JobOutcome` variants (`scheduling/domain/outcome.rs`):
 
 ```rust
 pub enum JobOutcome {
@@ -131,9 +133,9 @@ pub enum JobEffect {
 ```
 
 **Heartbeat**: every executing job is registered with the
-`HeartbeatSupervisor` (`services/heartbeat.rs`), which renews the
-`jobs:running:<id>` lease every 10s via a 10s ticker
-(`heartbeat.rs:28`). On SIGINT the server first awaits the worker drain
+`HeartbeatSupervisor` (`scheduling/app/heartbeat.rs`), which renews the
+`jobs:running:<id>` lease every 10s via a 10s ticker.
+On SIGINT the server first awaits the worker drain
 (bounded by `shutdown_grace_secs`), then calls `delete_all_running()` so
 only genuinely abandoned leases are cleared. Deleting leases *before* the
 drain would let a second worker steal jobs that are still running.
@@ -153,19 +155,19 @@ Pending jobs live in Redis sorted sets keyed by `jobs:pending:{N}` where
 `scheduler.shard_count` in the TOML).
 
 **Enqueue** routes each job to one shard:
-- **File jobs**: `compute_shard(job_id, shard_count)` (`services/redis.rs:53`)
+- **File jobs**: `compute_shard(job_id, shard_count)` (`shared/domain/sharding.rs`)
 - **Chunk jobs**: `compute_shard(parent_job_id, shard_count)`
 
 **Dequeue** uses a variadic `BZPOPMAX` across **all** `shard_count` keys in
-a single Redis call (`services/redis.rs:230`). The `worker_id` parameter
+a single Redis call (`scheduling/adapters/redis_scheduler.rs`). The `worker_id` parameter
 is no longer used for shard routing — it only appears in the
 `jobs:running:<id>` lease tag for stale-lease forensics. `worker_id` is
 derived from `INGEST_WORKER_ID` env or `crc32(hostname+pid)`
-(`derive_worker_id()`, `services/redis.rs:63`).
+(`derive_worker_id()`, `shared/domain/sharding.rs`).
 
 **Other shard-aware operations** iterate all shards explicitly:
 - `cancel_job` / `cancel_batch_jobs` — pipeline `ZREM` across all shard keys
-  (both now take `shard_count: u32` — `redis.rs:484`, `redis.rs:508`).
+  (both take `shard_count: u32` in `scheduling/adapters/redis_scheduler.rs`).
 - `recover_orphaned_jobs` — re-enqueues orphaned jobs to the correct shard;
   chunk jobs are routed by `parent_job_id` (not their own ID).
 - `promote_due_delayed` — encodes the shard in the delayed-queue score and
@@ -204,7 +206,7 @@ vars explicitly (`tests/run_integration_test.rs` has `mongo_uri()` /
 
 ## Auth: two paths
 
-**Storage auth** (`ProviderCache` in `ingest-core/src/storage.rs`): created
+**Storage auth** (`ProviderCache` in `ingest-core/src/storage/app/provider_cache.rs`): created
 once at startup. Silently falls back to a non-functional stub when env vars
 are missing — errors surface only as `tracing::error!` when that provider is
 actually used. Env vars per provider:
@@ -216,9 +218,9 @@ actually used. Env vars per provider:
 | S3 | `AWS_BUCKET`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION` (standard AWS SDK chain) |
 
 **Download source auth** (`AuthProviderRegistry`, built by
-`Services::build_auth_registry` in `ingest-core/src/services/builder.rs:78`):
+`Services::build_auth_registry` in `ingest-core/src/shared/app/services.rs`):
 uses `OAuthTokenProvider::from_env_or_file()`
-(`ingest-core/src/auth/oauth.rs:82`) which checks `~/.ingest/auth.toml`
+(`ingest-core/src/acquisition/adapters/oauth.rs`) which checks `~/.ingest/auth.toml`
 first, then falls back to env vars. The TOML load returns an empty
 `StoredAuthConfig` (no error) when the file is missing.
 
@@ -228,7 +230,7 @@ first, then falls back to env vars. The TOML load returns an empty
 
 ## Error handling
 
-`ingest-core/src/error.rs` — five types:
+`ingest-core/src/shared/domain/error.rs` — core error types:
 
 - **`AuthResolutionError`** — internal OAuth failure (mapping surface).
 - **`AppError`** — the modern unified error with exit codes 1–4 and 130.
@@ -270,7 +272,7 @@ Documented in README, but two are misleading:
 - `ingest files delete` — removed entirely (there is no `DeleteFile` RPC).
 - `ingest status jobs` — filter values: `pending`, `running`, `completed`,
   `failed`, `retrying`, `cancelled` (matches `JobStatus` in
-  `domain/status.rs:14-21`).
+  `shared/domain/state.rs`).
 
 ## Test structure
 
@@ -325,7 +327,7 @@ Integration test binaries:
   Merkle-root `file_hash`. Covers the chunk save-first invariant in
   `Hard-earned facts` below. Its TOML sets **`threshold_mb = 0`** — with
   a non-zero threshold the 4 MiB payload never exceeds it and no chunks
-  spawn (the chunk decision at `execute.rs:296` is a strict `>`), so do
+  spawn (the chunk decision at `scheduling/app/execute_file.rs` is a strict `>`), so do
   not "restore" a realistic threshold here.
 
 `RedisService::flush_db()` exists as a test-only helper.
@@ -337,7 +339,7 @@ run_integration_test -- --nocapture`.
 ## Reassembly / Download (`DownloadFile` RPC)
 
 Server-streaming RPC returning **original (decompressed) bytes** of any stored
-file (`grpc/server.rs:415-499`, `handlers/assemble.rs`). First frame is a
+file (`delivery/adapters/grpc/server.rs`, `delivery/app/reassemble.rs`). First frame is a
 header (mime, filename, size, is_chunked), subsequent frames carry bytes.
 Optional inclusive `range_start`/`range_end`.
 
@@ -353,7 +355,7 @@ full object into memory.
 `None` means no chunk-level compression was applied (passthrough). `Some("gzip")`
 means chunks were gzip-compressed. The per-chunk `ChunkRef.compression` (a
 `String`, `""` = passthrough) drives actual decompression in `stream_chunks`
-(`handlers/assemble.rs:178`).
+(`delivery/app/reassemble.rs`).
 
 ## Hard-earned facts
 
@@ -362,24 +364,24 @@ means chunks were gzip-compressed. The per-chunk `ChunkRef.compression` (a
   Redis before the `chunks_jobs` row existed in Mongo, `build_chunk_context`
   returned `None`, and `fail_job` marked the chunk as failed without re-enqueueing.
   Fix: `db.save_chunk_job(chunk.clone())` first, then `redis.enqueue_chunk_job(&chunk)`
-  (`handlers/scheduler.rs:575-578`). `ChunkJob` is small (strings + ints +
+  (`scheduling/app/scheduler.rs`). `ChunkJob` is small (strings + ints +
   Provider enum), so the clone is cheap. If you ever change this loop, keep
   the save-first invariant or the bug returns.
-- **`build_chunk_context` retries on `Ok(None)`** (`services/builder.rs:142`,
+- **`build_chunk_context` retries on `Ok(None)`** (`scheduling/app/context_builder.rs`,
   5 × 50 ms = 250 ms total) before giving up. Defense-in-depth — the
   producer fix above should make this never fire, but it covers Mongo
   write-visibility lag.
 - **On exhausted chunk context-build retries, re-enqueue (don't `fail_job`)** —
   `fail_job` would silently drop the chunk. The bounded re-enqueue uses
-  `redis.requeue_chunk_for_retry` (`services/redis.rs:291`), which clears
+  `redis.requeue_chunk_for_retry` (`scheduling/adapters/redis_scheduler.rs`), which clears
   the running lease, resets `jobs:state` to `pending`, and `ZADD`s the
   chunk back to the same shard with priority 0. After `max_retries`
   exhausts, the chunk goes to `failed`.
 - **Finalization race**: two chunks can simultaneously finalize the parent
   → second `MongoService::complete_job()` returns an error, logged at
-  `handlers/scheduler.rs:819` with `tracing::warn!("Chunk finalization insert
+  `scheduling/app/scheduler.rs` with `tracing::warn!("Chunk finalization insert
   conflict (race), parent already completed")` and finalization continues.
-  `complete_job` (`services/mongo.rs:125`) is idempotent via upsert, so
+  `complete_job` (`scheduling/adapters/facades.rs` + `storage/adapters/mongo_catalog.rs`) is idempotent via upsert, so
   the race manifests only on transient errors (not specifically E11000).
 - **Missing `Content-Length`** → `content_length = 0`, chunk spawning
   skipped, metadata size = 0. Actual byte count overwrites
@@ -387,7 +389,7 @@ means chunks were gzip-compressed. The per-chunk `ChunkRef.compression` (a
 - **`compress_video_local`** checks an `Arc<AtomicBool>` cancelled flag
   inside the `decode_av_frames` `spawn_blocking` for `compression_timeout_secs`
   deadline — this is independent of `job_timeout_secs`
-  (`handlers/jobs/compression.rs:583, 590-594`).
+  (`compression/adapters/video_codec.rs`).
 - **`compress_generic_local`** and **`compress_video_local`** are `async fn`
   wrapping `tokio::task::spawn_blocking` — synchronous IO inside.
   **Image compression** (`compress_image_local`) is also `async` but
@@ -395,19 +397,19 @@ means chunks were gzip-compressed. The per-chunk `ChunkRef.compression` (a
   `image` crate.
 - **`GenericCompressionStrategy` deserialization is lowercase**:
   `originalformat`, `gzip`, `zstd`, `zip`, `sevenz`, `none`
-  (`compression/generic.rs:10-20`, default is `OriginalFormat`).
+  (`compression/domain/generic.rs`, default is `OriginalFormat`).
 - **`ChunkJob` is self-sufficient**: carries its own `url`, auth headers,
   `dest_path` — no parent `FileJob` lookup at download time. Its `storage`
   is inherited from the resource `dest.provider` config (defaults to
   `Provider::Local`).
 - **Uses `wreq`, not `reqwest`** — Chrome124 UA emulation.
-- **Auth.toml load order**: `load_auth_config()` (`auth/device_auth.rs:235`)
+- **Auth.toml load order**: `load_auth_config()` (`acquisition/adapters/device_auth.rs`)
   returns `Default::default()` (empty `StoredAuthConfig`) when
   `~/.ingest/auth.toml` is missing — no error. `OAuthTokenProvider::from_env_or_file()`
   falls back to env vars when the TOML is absent or has no entry for that
   provider.
 - **`upsert_file_metadata` placeholder URL/Provider**: the `$setOnInsert`
-  placeholders in `services/mongo.rs:181-187` must use valid serde values:
+  placeholders in `storage/adapters/mongo_catalog.rs` must use valid serde values:
   `original_url` must be a valid URL (currently `"placeholder://pending"`,
   not `""`) and `storage_provider` must be lowercase (`"local"`, not
   `"Local"` — `Provider` uses `rename_all = "lowercase"`). Empty string
@@ -419,12 +421,12 @@ means chunks were gzip-compressed. The per-chunk `ChunkRef.compression` (a
   `BZPOPMAX ... 2.0` (2 s server-side block). Left at the default, every
   *idle* dequeue fails with `RedisError(timed out)` instead of returning
   `Ok(None)`, and `dequeue_returns_none_when_empty` fails. `get_connection`
-  (`services/redis.rs`) therefore builds connections with
+  (`shared/adapters/redis.rs`) therefore builds connections with
   `AsyncConnectionConfig::new().set_response_timeout(Some(3s))`. The
   setter is on `AsyncConnectionConfig`, **not** on `Client` — use
   `get_multiplexed_async_connection_with_config`.
 - **Chunked downloads of already-compressed files** — `default_chunk_compression(mime)`
-  (`compression/plan.rs:76`) maps already-compressed MIME types (RAR, ZIP,
+  (`compression/domain/plan.rs`) maps already-compressed MIME types (RAR, ZIP,
   7z, MP4, MKV, WebM, MP3, OGG, FLAC, JPEG, PNG, WebP, AVIF, PDF) to
   `GenericCompressionStrategy::OriginalFormat`, which serializes to `""`
   per-chunk and `None` in the manifest. No decompression is applied at
@@ -433,34 +435,34 @@ means chunks were gzip-compressed. The per-chunk `ChunkRef.compression` (a
   struct has non-Option fields (`file_hash`, `original_url`,
   `storage_provider`, `storage_path`, `original_file_size`, `mime_type`,
   `upload_date`, `duplicate_reference_count`). All must appear in the
-  `$setOnInsert` block of `upsert_file_metadata` (`services/mongo.rs`)
+  `$setOnInsert` block of `upsert_file_metadata` (`storage/adapters/mongo_catalog.rs`)
   so fresh inserts don't crash the BSON deserializer on reads. When adding a
   new non-Option field to `Metadata`, add it to BOTH the struct AND the
   `$setOnInsert` block — or the next `get_file_metadata` / `list_files` read
   will fail with "missing field".
   **Exception — `duplicate_reference_count`**: it must NOT appear in
-  `$setOnInsert`, because the same update document `$inc`s it (line ~175);
+  `$setOnInsert`, because the same update document `$inc`s it;
   listing the path in both operators makes MongoDB reject the whole update
   with error code 40 (`ConflictingUpdateOperators`: "Updating the path
   'duplicate_reference_count' would create a conflict"). The `$inc`
   initializes the field to 1 on insert, so the deserializer still sees it.
   That conflict broke **every single-file download** (job failed at the
-  dedup check `execute.rs:409`, retried ×3, then failed for good) until it
+  dedup check `scheduling/app/execute_file.rs`, retried ×3, then failed for good) until it
   was removed.
 - **README's "Current Limitations" / Storage Providers table is stale**.
   All four providers (`Local`, `Gdrive`, `Dropbox`, `S3`) are fully
-  implemented — `grep -rn 'todo!\|unimplemented' ingest-core/src/providers`
+  implemented — `grep -rn 'todo!\|unimplemented' ingest-core/src/storage/adapters`
   returns nothing. The README's "Dropbox stub" / "S3 stub" rows are wrong.
 - **Chunk compression strategy reflects the runtime choice, not the request.**
-  `compress_generic_local` (`handlers/jobs/compression.rs:800`) returns a
+  `compress_generic_local` (`compression/adapters/generic_codec.rs`) returns a
   tuple `(path, size, applied_strategy)` where `applied_strategy` is the
   strategy that was actually used. For the size-compare fallback (gzip grew
   the data), `applied_strategy = OriginalFormat` and the returned path is
   the original input (no `.gz` extension). The chunk handler in
-  `handlers/jobs/execute.rs` records this in `ChunkRef.compression`
+  `scheduling/app/execute_chunk.rs` records this in `ChunkRef.compression`
   (per-chunk). At finalize, the manifest's `compression` field is derived
   from per-chunk `ChunkRef.compression`, NOT from the requested
-  `chunk_job.compression_strategy` (`scheduler.rs:776-796`). The
+  `chunk_job.compression_strategy` (`scheduling/app/scheduler.rs`). The
   reassembler reads `chunk_refs[i].compression` per chunk when
   decompressing. **The invariant is: the bytes on disk and
   `ChunkRef.compression` must always agree.** Otherwise reassembly

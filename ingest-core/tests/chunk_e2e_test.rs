@@ -26,14 +26,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use ingest_core::config::RunConfig;
 use ingest_core::grpc::proto::ingest_service_client::IngestServiceClient;
 use ingest_core::grpc::proto::ingest_service_server::IngestServiceServer;
 use ingest_core::grpc::{self, proto};
-use ingest_core::models::{AppConfig, OutputFormat, load_config};
-use ingest_core::services::Services;
-use ingest_core::worker::{Shutdown, Worker};
-use ingest_core::{MongoService, TomlRawConfig, enqueue};
+use ingest_core::intake::load_config;
+use ingest_core::{
+    AppConfig, MongoService, OutputFormat, RunConfig, Services, Shutdown, TomlRawConfig, Worker,
+    enqueue,
+};
 use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -310,7 +310,7 @@ async fn wait_for_metadata(
     mongo: &MongoService,
     file_hash: &str,
     timeout: Duration,
-) -> ingest_core::models::Metadata {
+) -> ingest_core::Metadata {
     let deadline = std::time::Instant::now() + timeout;
     loop {
         if let Ok(Some(meta)) = mongo.get_file_metadata(file_hash).await {
